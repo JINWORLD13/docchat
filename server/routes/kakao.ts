@@ -10,7 +10,8 @@
 
 import { Router } from "express";
 import { acquire, release } from "../admission.ts";
-import { engine, UNRESTRICTED } from "../composition.ts";
+import { engine } from "../composition.ts";
+import { PUBLIC_ONLY } from "../scope.ts";
 import {
   callbackWaitResponse,
   collectWithBudget,
@@ -115,7 +116,7 @@ router.post(["/skill", "/skill/:token"], async (req, res) => {
 
   try {
     const { first, full } = collectWithBudget(
-      engine.ask(parsed.utterance, UNRESTRICTED, upstream.signal),
+      engine.ask(parsed.utterance, PUBLIC_ONLY, upstream.signal),
       Math.max(deadline - Date.now(), 250)
     );
 

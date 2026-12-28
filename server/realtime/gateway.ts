@@ -40,7 +40,7 @@ import {
 import { allowMessage, allowAction, allowHandshake, addSocket, removeSocket } from "./ratelimit.ts";
 import { readString } from "./payload.ts";
 import { isAllowedOrigin } from "../origins.ts";
-import { clientIp } from "../clientip.ts";
+import { requestIp } from "../clientip.ts";
 import { onSessionDestroyed, sessionUser, tokenFromCookieHeader } from "../auth.ts";
 
 const MAX_ROOM = 30;
@@ -113,7 +113,7 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
       // hex 쿠키로 연결 시도를 반복하는 것만으로 시도당 DB 조회 한 번씩을
       // 강제할 수 있다 — index.ts가 rateLimit을 requireLogin 앞에 두는 것과
       // 같은 이유다(싼 검사가 비싼 검사보다 앞).
-      const ip = clientIp(socket.handshake.address, socket.handshake.headers["x-forwarded-for"]);
+      const ip = requestIp(socket.handshake.headers, socket.handshake.address);
       if (!allowHandshake(ip)) {
         next(new Error("연결 시도가 너무 잦아요. 잠시 후 다시 시도해주세요."));
         return;
@@ -209,7 +209,7 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
     // "IP당" 제한이 "전체 공용" 제한이 되고, IP당 동시 연결 상한 때문에
     // 11번째 방문자부터 연결이 끊긴다. Express의 trust proxy는 HTTP에만
     // 적용되므로 소켓 쪽은 같은 계산을 직접 해준다(../clientip.ts).
-    const ip = clientIp(socket.handshake.address, socket.handshake.headers["x-forwarded-for"]);
+    const ip = requestIp(socket.handshake.headers, socket.handshake.address);
 
     // IP당 동시 연결 상한. 넘으면 붙자마자 끊는다 — 여기서 막지 않으면
     // 아래의 IP별 제한을 연결 수만큼 곱해서 우회할 수 있다.

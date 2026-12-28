@@ -103,6 +103,14 @@ evidence doesn't disappear; it moves from the documents to the image.
 select question, refused, top_similarity from query_logs order by id desc limit 20;
 ```
 
+Before a row is written, anything shaped like an email address, phone number, resident
+number or card number is masked ([server/mask.ts](server/mask.ts)), and rows older than
+`QUERY_LOG_RETENTION_DAYS` days are deleted (nothing is deleted when it is not set).
+
+Documents are public by default (anyone signed in). Send `visibility=private` when
+uploading or editing, and the document appears in lists, detail and answers only for
+requests that carry the admin token ([server/scope.ts](server/scope.ts)).
+
 ### Showing the evidence for every answer
 
 The filename, similarity, and a preview of each excerpt used goes above the answer,

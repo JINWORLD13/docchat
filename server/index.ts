@@ -22,6 +22,7 @@ import { faults } from "./faults.ts";
 import { requireAdmin, adminMode } from "./admin.ts";
 import { isAllowedOrigin } from "./origins.ts";
 import { requireLogin } from "./auth.ts";
+import { migrate } from "./migrate.ts";
 import { attachRealtime } from "./realtime/gateway.ts";
 import { roomStats } from "./realtime/rooms.ts";
 import { chatRateLimitStats } from "./realtime/ratelimit.ts";
@@ -245,6 +246,17 @@ app.use(errorHandler);
 // WebSocket(실시간 채팅)을 함께 받는다.
 const httpServer = createServer(app);
 attachRealtime(httpServer);
+
+// DB가 잠깐 안 되더라도 채팅과 상태 확인은 떠야 하므로 실패해도 켜고, 될 때까지 다시 시도한다.
+async function migrateUntilDone(): Promise<void> {
+  try {
+    await migrate();
+  } catch (e) {
+    console.error("DB 컬럼 추가 실패 — 30초 뒤 다시 시도:", e instanceof Error ? e.message : e);
+    setTimeout(() => void migrateUntilDone(), 30_000).unref();
+  }
+}
+await migrateUntilDone();
 
 const port = Number(process.env.PORT || 4000);
 httpServer.listen(port, () => {

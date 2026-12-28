@@ -21,6 +21,7 @@ export interface DocumentSummary {
   filename: string;
   uploaded_at: string;
   chunk_count: number;
+  is_private: boolean;
 }
 
 export interface DocumentDetail {

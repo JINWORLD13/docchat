@@ -14,7 +14,7 @@ import { queryEmbedder } from "./adapters/embedder.ts";
 import { pgVectorStore } from "./adapters/store.ts";
 import { geminiGenerator, ollamaGenerator, withFallback } from "./adapters/generator.ts";
 import { pgQueryLogger } from "./adapters/logger.ts";
-import type { AnswerGenerator, Scope } from "./types.ts";
+import type { AnswerGenerator } from "./types.ts";
 
 // 생성기 체인. GENERATORS="ollama,gemini"처럼 적으면 앞에서부터 시도하고,
 // 앞이 (첫 토큰 전에) 실패하면 다음으로 넘어간다 — 온디바이스 우선, 클라우드는
@@ -49,17 +49,3 @@ export const engine = createRagEngine({
   logger: pgQueryLogger,
   policy: { threshold: Number(process.env.SIMILARITY_THRESHOLD || 0.62) },
 });
-
-// 열람 범위에 제한이 없다 — 로그인한 사람은 같은 문서 코퍼스를 본다.
-//
-// 이제 로그인은 있다(auth.ts의 requireLogin이 질문·문서 경로를 막는다).
-// 그런데도 이 값이 여전히 null인 이유는, 인증과 인가가 다른 문제라서다.
-// "들어온 사람인가"는 세션으로 답할 수 있지만 "이 문서를 볼 수 있는가"는
-// documents에 소유자·그룹 컬럼이 있어야 답할 수 있고, 그 컬럼이 아직 없다.
-// 없는 필터를 있는 척하지 않으려고 저장소 어댑터가 범위 검색 자체를 막아둔
-// 것과 같은 태도다(adapters/store.ts).
-//
-// 그 컬럼이 생기면 이 상수는 "요청에서 꺼낸 사용자의 범위"로 바뀐다 —
-// 바뀌는 곳은 여기 한 줄과 그걸 넘기는 전송 계층이고, 실제로 걸러내는 건
-// 저장소 어댑터다.
-export const UNRESTRICTED: Scope = { groups: null };

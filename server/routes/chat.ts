@@ -11,7 +11,8 @@
 
 import { Router } from "express";
 import { acquire, release } from "../admission.ts";
-import { engine, UNRESTRICTED } from "../composition.ts";
+import { engine } from "../composition.ts";
+import { scopeOf } from "../scope.ts";
 import { loadImage } from "../images.ts";
 import type { ChatEvent, QuestionImage } from "../types.ts";
 
@@ -137,7 +138,7 @@ router.post("/", async (req, res) => {
   };
 
   try {
-    for await (const event of engine.ask(question, UNRESTRICTED, upstream.signal, image)) {
+    for await (const event of engine.ask(question, scopeOf(req), upstream.signal, image)) {
       send(event);
     }
   } catch (e) {

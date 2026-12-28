@@ -21,7 +21,7 @@ import {
   type SessionUser,
 } from "../auth.ts";
 import { TokenBuckets } from "../tokenbucket.ts";
-import { clientIp } from "../clientip.ts";
+import { requestIp } from "../clientip.ts";
 import { rateLimit } from "../ratelimit.ts";
 import { randomBytes } from "node:crypto";
 
@@ -41,7 +41,7 @@ sweeper.unref();
 // 프록시(Render) 뒤에서는 req.ip가 프록시 주소라, 그대로 쓰면 이 제한이
 // "전체 공용"이 되어 한 명의 추측 시도가 모두의 로그인을 막는다(clientip.ts).
 function limited(req: Parameters<typeof userFromRequest>[0]): boolean {
-  const ip = clientIp(req.socket.remoteAddress ?? "", req.headers["x-forwarded-for"]);
+  const ip = requestIp(req.headers, req.socket.remoteAddress);
   return !buckets.take(ip).ok;
 }
 

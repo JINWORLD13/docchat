@@ -8,6 +8,7 @@
 // 여기는 "그 알고리즘을 HTTP 요청에 어떻게 붙이느냐"만 다룬다.
 
 import type { RequestHandler } from "express";
+import { requestIp } from "./clientip.ts";
 import { TokenBuckets, type TokenBucketStats } from "./tokenbucket.ts";
 
 const CAPACITY = Number(process.env.RL_CAPACITY || 10); // 순간 허용 버스트
@@ -19,7 +20,7 @@ const SWEEP_INTERVAL_MS = 60 * 1000;
 const buckets = new TokenBuckets(CAPACITY, REFILL_PER_SEC);
 
 export const rateLimit: RequestHandler = (req, res, next) => {
-  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const ip = requestIp(req.headers, req.socket.remoteAddress);
   const result = buckets.take(ip);
 
   if (!result.ok) {

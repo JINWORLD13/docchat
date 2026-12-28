@@ -86,6 +86,12 @@ LLM API를 한 번 호출해서 답을 받는 것과, 믿고 쓸 수 있는 AI �
 select question, refused, top_similarity from query_logs order by id desc limit 20;
 ```
 
+기록할 때 이메일·전화번호·주민번호·카드번호 모양은 가리고([server/mask.ts](server/mask.ts)),
+`QUERY_LOG_RETENTION_DAYS`에 적은 날수가 지난 줄은 지움(안 적으면 지우지 않음).
+
+문서는 기본이 공개(로그인한 누구나)이고, 올리거나 고칠 때 `visibility=private`를 주면
+관리자 토큰이 있는 요청에만 목록·상세·답변 근거로 나옴([server/scope.ts](server/scope.ts)).
+
 ### 답변마다 근거 보여주기
 
 답변에 쓴 발췌의 파일명, 유사도, 미리보기를 답변 위에 붙이고 본문에도 [1], [2]로

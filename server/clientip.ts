@@ -13,6 +13,24 @@
 // 그래서 Express가 하는 계산을 소켓 쪽에도 똑같이 해준다. 로직을 순수 함수로
 // 떼어놓은 덕에 "홉 수를 잘못 세면 어떻게 되는가"를 테스트로 고정할 수 있다.
 
+import type { IncomingHttpHeaders } from "node:http";
+
+// 요청 하나의 클라이언트 IP. HTTP와 소켓이 모두 이 함수로 정한다.
+//
+// Render는 앞에 Cloudflare와 자체 프록시가 함께 있고, 들어온 X-Forwarded-For를
+// 지우지 않고 뒤에 덧붙인다. 그래서 홉 수를 세는 대신, Cloudflare가 매번 새로
+// 써주는 CF-Connecting-IP를 쓴다(클라이언트가 같은 이름으로 보내도 덮어쓴다).
+// RENDER는 Render가 실행 환경에 넣어주는 값이라, 다른 곳에서는 이 헤더를 보지 않는다.
+export function requestIp(
+  headers: IncomingHttpHeaders,
+  remoteAddress: string | undefined,
+  onRender: boolean = Boolean(process.env.RENDER)
+): string {
+  const cf = headers["cf-connecting-ip"];
+  if (onRender && typeof cf === "string" && cf.trim()) return cf.trim();
+  return clientIp(remoteAddress, headers["x-forwarded-for"]);
+}
+
 // 신뢰할 프록시 홉 수. index.ts의 TRUST_PROXY와 같은 값을 읽는다 —
 // 두 경로가 다른 기준으로 IP를 정하면 한쪽만 뚫린다.
 export function trustedHops(raw: string | undefined = process.env.TRUST_PROXY): number {

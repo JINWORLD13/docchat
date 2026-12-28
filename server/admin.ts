@@ -32,6 +32,11 @@ function isLoopback(req: Request): boolean {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 }
 
+// 관리자 권한이 있는 요청인가. 막지 않고 묻기만 한다(문서 열람 범위 — scope.ts).
+export function hasAdminAccess(req: Request): boolean {
+  return ADMIN_TOKEN ? tokenMatches(req.get("x-admin-token")) : isLoopback(req);
+}
+
 // 위 두 단계를 그대로 쓰되 거절 문구만 용도에 맞게 바꾼다.
 // 문구가 중요한 이유는, 막혔을 때 무엇을 해야 하는지가 화면에 그대로 뜨기 때문이다.
 // 토큰이 틀렸을 때 401이 아니라 403인 이유:

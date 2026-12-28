@@ -94,6 +94,12 @@ LLM APIを一度呼んで答えをもらうことと、信頼して使えるAI�
 select question, refused, top_similarity from query_logs order by id desc limit 20;
 ```
 
+記録する前にメール・電話番号・個人番号・カード番号の形をした部分は伏せ([server/mask.ts](server/mask.ts))、
+`QUERY_LOG_RETENTION_DAYS` に書いた日数を過ぎた行は削除する(書かなければ削除しない)。
+
+文書は既定で公開(ログインした人なら誰でも)。アップロードや編集のときに `visibility=private` を渡すと、
+管理者トークンを持つリクエストにだけ一覧・詳細・回答の根拠として出る([server/scope.ts](server/scope.ts))。
+
 ### 回答ごとに根拠を見せる
 
 回答に使った抜粋のファイル名、類似度、プレビューを回答の上に添え、

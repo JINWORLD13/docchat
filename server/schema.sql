@@ -9,6 +9,10 @@ create table if not exists documents (
   uploaded_at timestamptz not null default now()
 );
 
+-- 볼 수 있는 그룹. null이면 로그인한 누구나 보는 공개 문서다(server/scope.ts).
+-- 이미 만들어진 DB에도 붙도록 따로 추가한다. 서버도 켜질 때 같은 문장을 실행한다(migrate.ts).
+alter table documents add column if not exists allowed_groups text[];
+
 create table if not exists chunks (
   id serial primary key,
   document_id int not null references documents(id) on delete cascade,

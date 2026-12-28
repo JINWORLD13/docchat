@@ -2,6 +2,7 @@ import { Router, type ErrorRequestHandler, type RequestHandler } from "express";
 import multer from "multer";
 import { sniffImage } from "../imagetype.ts";
 import { saveImage, loadImage } from "../images.ts";
+import { requestIp } from "../clientip.ts";
 import { TokenBuckets } from "../tokenbucket.ts";
 import { requireLogin } from "../auth.ts";
 
@@ -52,7 +53,7 @@ const sweeper = setInterval(() => {
 sweeper.unref();
 
 const limitUploads: RequestHandler = (req, res, next) => {
-  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const ip = requestIp(req.headers, req.socket.remoteAddress);
   const result = uploadBuckets.take(ip);
   if (!result.ok) {
     res.setHeader("Retry-After", String(result.retryAfterSec));
@@ -75,7 +76,7 @@ const viewBuckets = new TokenBuckets(
 );
 
 const limitViews: RequestHandler = (req, res, next) => {
-  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const ip = requestIp(req.headers, req.socket.remoteAddress);
   const result = viewBuckets.take(ip);
   if (!result.ok) {
     res.setHeader("Retry-After", String(result.retryAfterSec));

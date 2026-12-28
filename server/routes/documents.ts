@@ -9,6 +9,7 @@ import { chunkText } from "../chunk.ts";
 // 벤더 모듈을 직접 부르면 EMBEDDER 스위치가 질문에만 적용되는 사고가 난다.
 import { embedDocuments } from "../embedding.ts";
 import { requireWriteAccess } from "../admin.ts";
+import { groupsFor, scopeOf } from "../scope.ts";
 
 const router = Router();
 // fileSize 말고도 상한을 준다. 이유는 routes/images.ts에 적어둔 것과 같다 —
@@ -43,6 +44,7 @@ type DocumentSummary = {
   filename: string;
   uploaded_at: Date;
   chunk_count: number;
+  is_private: boolean;
 };
 
 type DocumentDetail = {
@@ -94,13 +96,16 @@ async function insertChunks(
   }
 }
 
-router.get("/", async (_req, res) => {
+router.get("/", async (req, res) => {
   const { rows } = await pool.query<DocumentSummary>(
-    `select d.id, d.filename, d.uploaded_at, count(c.id)::int as chunk_count
+    `select d.id, d.filename, d.uploaded_at, count(c.id)::int as chunk_count,
+            d.allowed_groups is not null as is_private
        from documents d
        left join chunks c on c.document_id = d.id
+      where d.allowed_groups is null or d.allowed_groups && $1::text[]
       group by d.id
-      order by d.id desc`
+      order by d.id desc`,
+    [scopeOf(req).groups]
   );
   res.json(rows);
 });
@@ -113,8 +118,10 @@ router.get("/:id", async (req, res) => {
     return;
   }
   const { rows } = await pool.query<DocumentDetail>(
-    "select id, filename, content from documents where id = $1",
-    [id]
+    // 볼 수 없는 문서도 "없음"으로 답한다. 403을 주면 그 번호에 문서가 있다는 걸 알려주는 셈이다.
+    `select id, filename, content from documents
+      where id = $1 and (allowed_groups is null or allowed_groups && $2::text[])`,
+    [id, scopeOf(req).groups]
   );
   const doc = rows[0];
   if (!doc) {
@@ -138,6 +145,12 @@ router.post("/", requireWriteAccess, upload.single("file"), async (req, res) => 
     return;
   }
 
+  const groups = groupsFor(req.body?.visibility ?? "public");
+  if (groups === undefined) {
+    res.status(400).json({ error: "visibility는 public 또는 private이어야 합니다." });
+    return;
+  }
+
   const text = req.file.buffer.toString("utf8");
   if (!text.trim()) {
     res.status(400).json({ error: "문서 내용이 비어 있습니다." });
@@ -156,8 +169,8 @@ router.post("/", requireWriteAccess, upload.single("file"), async (req, res) => 
     try {
       await client.query("begin");
       const docResult = await client.query<{ id: number }>(
-        "insert into documents (filename, content) values ($1, $2) returning id",
-        [filename, text]
+        "insert into documents (filename, content, allowed_groups) values ($1, $2, $3) returning id",
+        [filename, text, groups]
       );
       const inserted = docResult.rows[0];
       if (!inserted) throw new Error("문서 insert가 id를 돌려주지 않았습니다.");
@@ -183,6 +196,13 @@ router.put("/:id", requireWriteAccess, async (req, res) => {
     res.status(400).json({ error: "잘못된 문서 id입니다." });
     return;
   }
+  // visibility를 안 보내면 지금 공개 범위를 그대로 둔다.
+  const visibility: unknown = req.body?.visibility;
+  const groups = groupsFor(visibility);
+  if (visibility !== undefined && groups === undefined) {
+    res.status(400).json({ error: "visibility는 public 또는 private이어야 합니다." });
+    return;
+  }
   const text = String(req.body?.content ?? "").trim();
   if (!text) {
     res.status(400).json({ error: "문서 내용이 비어 있습니다." });
@@ -201,8 +221,11 @@ router.put("/:id", requireWriteAccess, async (req, res) => {
     try {
       await client.query("begin");
       const updated = await client.query<{ id: number }>(
-        "update documents set content = $1 where id = $2 returning id",
-        [text, id]
+        `update documents
+            set content = $1,
+                allowed_groups = case when $3::boolean then $4::text[] else allowed_groups end
+          where id = $2 returning id`,
+        [text, id, visibility !== undefined, groups ?? null]
       );
       if (updated.rows.length === 0) {
         await client.query("rollback");

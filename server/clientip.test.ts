@@ -9,7 +9,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clientIp, trustedHops } from "./clientip.ts";
+import { clientIp, requestIp, trustedHops } from "./clientip.ts";
 
 test("신뢰하지 않으면(기본) XFF를 아예 보지 않는다", () => {
   // 프록시가 없는데 헤더를 믿으면, 공격자가 요청마다 다른 IP인 척할 수 있다.
@@ -54,4 +54,15 @@ test("TRUST_PROXY는 숫자가 아니면 0으로 본다 (안전한 쪽)", () => 
   assert.equal(trustedHops(undefined), 0);
   assert.equal(trustedHops("true"), 0, "설정 실수로 헤더를 믿어버리지 않는다");
   assert.equal(trustedHops("-1"), 0);
+});
+
+test("Render에서는 Cloudflare가 써준 IP를 쓴다 — X-Forwarded-For를 바꿔도 같은 사람", () => {
+  for (const fake of ["198.51.100.1", "198.51.100.2"]) {
+    const headers = { "x-forwarded-for": `${fake}, 10.1.1.1`, "cf-connecting-ip": "203.0.113.7" };
+    assert.equal(requestIp(headers, "10.0.0.2", true), "203.0.113.7");
+  }
+});
+
+test("Render가 아니면 CF-Connecting-IP를 믿지 않는다", () => {
+  assert.equal(requestIp({ "cf-connecting-ip": "1.1.1.1" }, "10.0.0.2", false), "10.0.0.2");
 });

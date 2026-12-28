@@ -50,7 +50,7 @@ function fakeRes(): FakeRes {
 function hit(ip: string): { passed: boolean; res: FakeRes } {
   const res = fakeRes();
   let passed = false;
-  const req = { ip, socket: { remoteAddress: ip } } as unknown as Request;
+  const req = { headers: {}, socket: { remoteAddress: ip } } as unknown as Request;
   rateLimit(req, res as unknown as Response, () => {
     passed = true;
   });
