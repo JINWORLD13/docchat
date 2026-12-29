@@ -81,12 +81,16 @@ router.post("/signup", async (req, res) => {
     return;
   }
   if (password.length < MIN_PASSWORD || password.length > MAX_PASSWORD) {
-    res.status(400).json({ error: `비밀번호는 ${MIN_PASSWORD}자 이상이어야 해요.` });
+    // 너무 긴 경우에도 "8자 이상"이라고만 하면, 이미 80자를 넣은 사람은 무엇을
+    // 고쳐야 하는지 알 수 없다. 조건을 양쪽 다 말한다.
+    res
+      .status(400)
+      .json({ error: `비밀번호는 ${MIN_PASSWORD}자 이상 ${MAX_PASSWORD}자 이하여야 해요.` });
     return;
   }
 
   try {
-    const user = await createUser(username, hashPassword(password), displayName, false);
+    const user = await createUser(username, await hashPassword(password), displayName, false);
     await startSession(req, res, user);
   } catch (e) {
     if (isUniqueViolation(e)) {
@@ -118,8 +122,8 @@ router.post("/login", async (req, res) => {
   // 401이 500이 됐다. 시간을 맞추려고 넣은 코드가 상태 코드로 존재 여부를
   // 알려주는, 원래 막으려던 것보다 더 굵은 신호가 된 셈이다.
   const ok = found
-    ? verifyPassword(password, found.passwordHash)
-    : (verifyPassword(password, DUMMY_PASSWORD_HASH), false);
+    ? await verifyPassword(password, found.passwordHash)
+    : (await verifyPassword(password, DUMMY_PASSWORD_HASH), false);
 
   if (!found || !ok) {
     res.status(401).json({ error: "아이디 또는 비밀번호가 맞지 않아요." });

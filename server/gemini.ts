@@ -33,8 +33,37 @@ function mockVector(text: string, dim: number = EMBEDDING_DIM): number[] {
   return v;
 }
 
-async function* mockStream(): AsyncGenerator<AnswerChunk> {
+// 모의 응답의 조각 사이 지연(ms). 기본은 0이다 — 부하 테스트는 지연 없이 돌아야
+// 내 코드의 처리량을 잰다. 값을 주면 mock으로도 "답이 흘러나오는 중"이라는
+// 상태가 생겨서, 그 상태에서만 일어나는 일을 키 없이 재현할 수 있다:
+// 답변 도중 취소, 탭 닫기, 그리고 종료 신호를 받았을 때 진행 중인 답변을
+// 끝까지 내보내는지(shutdown.ts).
+const MOCK_CHUNK_DELAY_MS = Number(process.env.MOCK_CHUNK_DELAY_MS || 0);
+
+// 기다리되, 신호가 오면 바로 깬다.
+// 그냥 setTimeout으로 기다리면 사용자가 떠난 뒤에도 남은 대기를 끝까지 채운다 —
+// 그동안 처리 슬롯 하나가 아무도 안 기다리는 요청에 묶인다.
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function* mockStream(signal?: AbortSignal): AsyncGenerator<AnswerChunk> {
   for (const part of ["부하 ", "테스트용 ", "모의 응답입니다 [1]."]) {
+    if (MOCK_CHUNK_DELAY_MS > 0) await sleep(MOCK_CHUNK_DELAY_MS, signal);
     yield { text: part };
   }
   yield { usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 12 } };
@@ -58,7 +87,24 @@ const RETRYABLE = new Set([429, 500, 503, 504]);
 // 외부 호출 하나가 매달릴 수 있는 최대 시간.
 const STREAM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 60_000);
 
-async function withRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
+// 임베딩 호출의 상한. 생성보다 훨씬 짧다 — 임베딩은 한 번에 응답 하나가 오는
+// 호출이라 정상이면 1초 안팎이고, 업로드 쪽도 청크 10개씩 끊어 보낸다
+// (routes/documents.ts).
+//
+// 생성에만 타임아웃이 있고 여기에는 없었다. SDK는 timeout을 주지 않으면 아예
+// 걸지 않으므로, 임베딩 API가 응답도 오류도 없이 멎으면 질문이 처리 슬롯을 쥔 채
+// 수 분을 매달린다. 그 동안 "실패"가 하나도 기록되지 않아 임베딩 회로
+// (breaker.embed)도 열리지 않는다 — 아래 streamAnswer 주석이 말하는 그 마비가
+// 질문 경로의 맨 앞단에서 그대로 일어난다. 상한을 넘기면 오류로 끝나고, 그
+// 오류가 회로에 실패로 쌓인다(adapters/embedder.ts).
+const EMBED_TIMEOUT_MS = Number(process.env.EMBED_TIMEOUT_MS || 15_000);
+
+// signal: 재시도 사이의 대기를 깨우는 데 쓴다(호출 자체를 끊는 건 fn의 몫이다).
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  label: string,
+  signal?: AbortSignal
+): Promise<T> {
   const delays = [500, 1000, 2000];
   for (let attempt = 0; ; attempt++) {
     try {
@@ -75,7 +121,7 @@ async function withRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
       // 재시도의 목적은 "부하를 흩는 것"이기도 하다.
       const jittered = wait / 2 + Math.random() * wait;
       console.warn(`${label} ${status} - ${Math.round(jittered)}ms 후 재시도 (${attempt + 1}/${delays.length})`);
-      await new Promise((r) => setTimeout(r, jittered));
+      await sleep(jittered, signal);
     }
   }
 }
@@ -93,7 +139,11 @@ export async function embedTexts(
       ai.models.embedContent({
         model: EMBEDDING_MODEL,
         contents: texts,
-        config: { taskType, outputDimensionality: EMBEDDING_DIM },
+        config: {
+          taskType,
+          outputDimensionality: EMBEDDING_DIM,
+          httpOptions: { timeout: EMBED_TIMEOUT_MS },
+        },
       }),
     "임베딩"
   );
@@ -130,7 +180,7 @@ export async function streamAnswer(
     throw Object.assign(new Error("mock LLM 장애"), { status: 503 });
   }
 
-  if (PROVIDER === "mock") return mockStream();
+  if (PROVIDER === "mock") return mockStream(signal);
 
   // 이미지는 base64 inline 파트로 프롬프트와 함께 보낸다.
   // Buffer.from(뷰)가 아니라 (buffer, offset, length)로 만드는 이유:
@@ -167,6 +217,7 @@ export async function streamAnswer(
         contents,
         config: { abortSignal: signal, httpOptions: { timeout: STREAM_TIMEOUT_MS } },
       }),
-    "생성"
+    "생성",
+    signal
   );
 }

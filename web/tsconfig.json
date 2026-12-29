@@ -4,5 +4,9 @@
   // Node API가 보이거나, 설정 파일에서 DOM이 보이는 이상한 상태가 된다.
   // 그래서 프로젝트를 둘로 나누고 여기서는 참조만 한다.
   "files": [],
-  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }]
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.node.json" },
+    { "path": "./tsconfig.test.json" }
+  ]
 }

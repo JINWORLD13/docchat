@@ -125,7 +125,11 @@ Bulkhead(コネクションプールをreadPool·writePool·mediaPoolの3つに�
 画像の取得が質問応答を飢えさせないように)、Circuit Breaker(埋め込み・クラウド生成・
 ローカル生成それぞれ)、Graceful Degradationを自前で実装した。ボトルネックは推測せず、
 実際に負荷をかけて測定し(LLMではなくDBプールだった)、各レイヤーの挙動を単体テストで
-固定した。(`cd server && npm test` — 152件)
+固定した。(`cd server && npm test` — 175件)
+
+サーバーが落ちる瞬間も同じ基準で扱った。終了シグナル(SIGTERM)を受けると新しい接続を
+止め、進行中の回答は猶予時間のうちに最後まで送り切ってから、ソケット → DBプールの順に
+閉じる(Graceful Shutdown — `server/shutdown.ts`、RELIABILITY 5-2)。
 
 施策ごとの実測（同時50接続・LLMはmockで隔離）: Admission Controlでプール待機列
 88 → 6、回路オープンで障害中の遅延 500 → 190ms（ハードエラー0）、埋め込み
@@ -373,6 +377,7 @@ server/
   origins.ts          オリジン許可の判定 — HTTP·ソケット·CSRF検査で共有
   admission.ts        同時実行の上限 + 待機デッドライン (load shedding)
   breaker.ts          サーキットブレーカー — 埋め込み·クラウド生成·ローカル生成の3つ
+  shutdown.ts         終了手順 — 新規接続の遮断 → 進行中レスポンスの排出 → ソケット·DBプール返却
   admin.ts            障害注入エンドポイントの保護 (トークン / ループバック)
   faults.ts           ランタイム障害注入スイッチ (デモ用)
   rag/
@@ -398,15 +403,18 @@ server/
   scripts/            負荷テスト, キャッシュベンチ, 防御レイヤーのデモ
   schema.sql
   tsconfig.json       ビルドなし — Nodeが型を剥がして実行, tscは検査のみ
-  *.test.ts           単体テスト152件
+  *.test.ts           単体テスト175件
                       (RAGコア·コアの境界·チャンキング·token bucket·rate limit·breaker
                        ·admission·rooms·imagetype·ソケットのペイロード·クライアントIP
                        ·オリジン判定·ソケットの連投制限·アカウント/セッション·カカオ
-                       アダプタ·Ollamaストリーム·生成器フォールバックチェーン)
+                       アダプタ·Ollamaストリーム·生成器フォールバックチェーン·終了手順
+                       ·ログのマスキング)
 web/
   src/
     types.ts          サーバーと揃えた契約 (ドキュメント·SSEイベント·metrics)
-    api.ts            fetch + SSEパース + 認証呼び出し (401 → ログイン画面へ復帰)
+    api.ts            fetch + SSE読み取り + 認証呼び出し (401 → ログイン画面へ復帰)
+    sse.ts            SSEフレームパーサー — 任意のチャンク境界·マルチバイト分割に耐える
+                      (テスト8件、`cd web && npm test`)
     images.ts         画像添付のフロント側ユーティリティ (アップロード → id)
     App.tsx           AuthGateの後ろの上部タブ — ドキュメントQ&A / リアルタイムチャット / ダッシュボード
     components/       AuthGate(ゲスト·ログイン·登録) / Sidebar(アップロード/一覧) / Chat

@@ -46,6 +46,14 @@ function pushLog(text: string, kind: LogKind): LogEntry[] {
 // 개발 모드에서 effect를 두 번 돌리므로 그냥 넣으면 두 줄이 된다.
 const RESUMED = "관측 재개 — 다른 탭에 있는 동안의 변화는 기록되지 않았습니다";
 
+// 폴링 실패를 배너에 넣을 짧은 이유로 바꾼다. 브라우저가 주는 문구는
+// 제각각이고 영어라("Failed to fetch", "Load failed") 그대로 보여주지 않는다.
+function reasonOf(e: unknown): string {
+  if (e instanceof DOMException && e.name === "TimeoutError") return "응답 시간 초과";
+  if (e instanceof TypeError) return "네트워크 오류";
+  return e instanceof Error ? e.message : "연결 실패";
+}
+
 export default function Dashboard() {
   const [m, setM] = useState<MetricsResponse | null>(null);
   const [faultOn, setFaultOn] = useState(false);
@@ -53,10 +61,6 @@ export default function Dashboard() {
   const [busy, setBusy] = useState(false);
   // 서버에 닿지 못하는 상태. null이면 정상.
   const [offline, setOffline] = useState<string | null>(null);
-  // 폴링이 겹치는 걸 막는다. 응답이 1초보다 오래 걸리면 요청이 쌓이고,
-  // 늦게 온 응답이 먼저 온 응답을 덮어써 비교 기준(lastMetrics)이 뒤죽박죽이 된다 —
-  // 하필 그 상황(서버가 느려진 상황)이 회로 전이를 정확히 봐야 할 때다.
-  const inFlight = useRef(false);
   // 장애 토글 직후 잠깐은 폴링이 버튼 상태를 되돌리지 못하게 막는다.
   // 이미 날아가 있던 요청이 예전 값을 들고 늦게 도착하면 버튼이 깜빡인다.
   const holdFaultUntil = useRef(0);
@@ -73,11 +77,38 @@ export default function Dashboard() {
     if (lastMetrics && logStore[0]?.text !== RESUMED) addLog(RESUMED, "info");
 
     let alive = true;
+    // 화면을 떠나면 날아가 있던 요청도 끊는다(아래 정리 함수).
+    const controller = new AbortController();
+    // 폴링이 겹치는 걸 막는다. 응답이 1초보다 오래 걸리면 요청이 쌓이고,
+    // 늦게 온 응답이 먼저 온 응답을 덮어써 비교 기준(lastMetrics)이 뒤죽박죽이 된다 —
+    // 하필 그 상황(서버가 느려진 상황)이 회로 전이를 정확히 봐야 할 때다.
+    // (요청이 영영 안 끝나 이 값이 true로 굳는 일은 fetchMetrics의 타임아웃이 막는다)
+    //
+    // ref가 아니라 이 effect의 지역 변수다. 수명이 "이번 폴링 루프"와 같아야
+    // 하기 때문이다 — 컴포넌트에 걸어 두면 StrictMode의 두 번째 effect가 첫 번째
+    // (이미 버려진) 루프의 요청이 끝나길 기다리느라 첫 지표가 1초 늦게 뜬다.
+    let inFlight = false;
+    // 직전 폴링이 실패했는가. 끊김↔복구의 "전이"만 로그에 남기려고 기억한다.
+    let down = false;
+    // 브라우저 탭이 가려져 폴링을 쉬었는가.
+    let paused = false;
+
     const tick = async (): Promise<void> => {
-      if (inFlight.current) return;
-      inFlight.current = true;
+      if (inFlight) return;
+      // 보이지 않는 탭에서는 쉰다. 아무도 안 보는 화면이 1초마다 서버를 두드릴
+      // 이유가 없고, 열어 둔 채 잊은 탭 하나가 무료 인스턴스를 밤새 깨워 둔다.
+      // 쉬었다는 사실은 돌아왔을 때 로그에 남긴다 — 위의 RESUMED와 같은 이유다.
+      if (document.hidden) {
+        paused = true;
+        return;
+      }
+      if (paused) {
+        paused = false;
+        if (logStore[0]?.text !== RESUMED) addLog(RESUMED, "info");
+      }
+      inFlight = true;
       try {
-        const data = await fetchMetrics();
+        const data = await fetchMetrics(controller.signal);
         if (!alive) return;
         // 비교 기준도 컴포넌트 바깥에 있다. 그래서 탭을 옮겨 있는 동안 회로가
         // 열렸다면, 돌아온 뒤 첫 폴링이 그 전이를 잡아낸다 (시각은 돌아온 시각).
@@ -101,27 +132,33 @@ export default function Dashboard() {
         lastMetrics = data;
         setM(data);
         if (Date.now() >= holdFaultUntil.current) setFaultOn(data.faults.llmFail);
-        setOffline((was) => {
-          if (was) addLog("서버 연결 복구", "ok");
-          return null;
-        });
+        // 로그는 상태 갱신 함수 밖에서 남긴다. 예전엔 setOffline((was) => …)
+        // 안에서 addLog를 불렀는데, 갱신 함수는 순수해야 한다 — React는 개발
+        // 모드에서 그걸 두 번 불러 확인하므로 "연결 복구"가 두 줄씩 찍혔다.
+        if (down) {
+          down = false;
+          addLog("서버 연결 복구", "ok");
+        }
+        setOffline(null);
       } catch (e) {
         if (!alive) return;
         // 예전엔 여기서 조용히 삼켰다. 그러면 "서버가 죽었다"와 "모든 지표가
         // 0이라 완벽히 건강하다"가 화면에서 똑같이 보인다 — 신뢰성 대시보드가
         // 유일하게 헷갈리면 안 되는 두 상태다.
-        setOffline((was) => {
-          if (!was) addLog("서버에 연결하지 못했습니다 — 지표는 마지막 값입니다", "danger");
-          return e instanceof Error ? e.message : "연결 실패";
-        });
+        if (!down) {
+          down = true;
+          addLog("서버에 연결하지 못했습니다 — 지표는 마지막 값입니다", "danger");
+        }
+        setOffline(reasonOf(e));
       } finally {
-        inFlight.current = false;
+        inFlight = false;
       }
     };
     void tick();
     const id = setInterval(() => void tick(), 1000);
     return () => {
       alive = false;
+      controller.abort();
       clearInterval(id);
     };
   }, []);

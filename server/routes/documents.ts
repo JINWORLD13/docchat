@@ -77,6 +77,16 @@ async function chunkAndEmbed(text: string): Promise<EmbedResult> {
   return { tooLarge: false, chunks, embeddings };
 }
 
+// 트랜잭션을 되돌린다. 되돌리기 자체의 실패는 삼킨다.
+//
+// 여기 오는 건 이미 무언가 실패한 뒤다. 그 실패가 "커넥션이 끊겼다"였다면
+// rollback도 같은 이유로 실패하는데, 그 오류를 그대로 던지면 원래 오류를 덮어써
+// 로그에 원인 대신 "rollback 실패"만 남는다. 끊긴 커넥션의 트랜잭션은 DB가
+// 알아서 되돌리므로 놓치는 것도 없다. 원인을 지키는 쪽을 택한다.
+async function rollback(client: pg.PoolClient): Promise<void> {
+  await client.query("rollback").catch(() => undefined);
+}
+
 async function insertChunks(
   client: pg.PoolClient,
   docId: number,
@@ -178,7 +188,7 @@ router.post("/", requireWriteAccess, upload.single("file"), async (req, res) => 
       await client.query("commit");
       res.json({ id: inserted.id, filename, chunkCount: chunks.length });
     } catch (e) {
-      await client.query("rollback");
+      await rollback(client);
       throw e;
     } finally {
       client.release();
@@ -203,7 +213,15 @@ router.put("/:id", requireWriteAccess, async (req, res) => {
     res.status(400).json({ error: "visibility는 public 또는 private이어야 합니다." });
     return;
   }
-  const text = String(req.body?.content ?? "").trim();
+  // 문자열인지부터 본다. String()으로 뭉개면 { content: {...} }가 "[object Object]"
+  // 라는 "내용"이 되어 원문을 덮어쓰고, 그 글자들이 임베딩까지 된다 — 호출하는
+  // 쪽의 버그 하나가 문서를 조용히 망가뜨린다. 모양이 틀린 요청은 거절한다.
+  const content: unknown = req.body?.content;
+  if (typeof content !== "string") {
+    res.status(400).json({ error: "문서 내용(content)은 문자열이어야 합니다." });
+    return;
+  }
+  const text = content.trim();
   if (!text) {
     res.status(400).json({ error: "문서 내용이 비어 있습니다." });
     return;
@@ -237,7 +255,7 @@ router.put("/:id", requireWriteAccess, async (req, res) => {
       await client.query("commit");
       res.json({ id, chunkCount: chunks.length });
     } catch (e) {
-      await client.query("rollback");
+      await rollback(client);
       throw e;
     } finally {
       client.release();

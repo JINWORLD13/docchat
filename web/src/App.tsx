@@ -4,6 +4,7 @@ import Chat from "./components/Chat";
 import Dashboard from "./components/Dashboard";
 import AuthGate from "./components/AuthGate";
 import LiveChat from "./realtime/LiveChat";
+import { saveRoom } from "./realtime/session";
 import { fetchDocuments, fetchMe, logout, setSessionExpiredHandler } from "./api";
 import type { DocumentSummary, Me } from "./types";
 
@@ -34,7 +35,10 @@ export default function App() {
     //
     // setMe(null)을 그대로 넘기지 않고 감싸는 이유: setMe에 함수를 넘기면
     // React가 그걸 "이전 값으로 다음 값을 만드는 함수"로 해석한다.
-    setSessionExpiredHandler(() => setMe(null));
+    setSessionExpiredHandler(() => {
+      saveRoom(null); // 로그아웃과 같은 이유(handleLogout) — 다음 로그인이 이어받지 않게
+      setMe(null);
+    });
 
     fetchMe()
       .then(setMe)
@@ -56,7 +60,12 @@ export default function App() {
 
   async function handleLogout() {
     await logout().catch(() => undefined); // 실패해도 화면은 로그아웃한다
-    // 새로고침으로 모든 상태(소켓·대화·저장된 방)를 깨끗이 비운다.
+    // 있던 방은 직접 지운다. 새로고침은 메모리의 상태만 비우고 sessionStorage는
+    // 그대로 둔다(탭이 살아 있는 한 유지되는 게 그 저장소의 정의다). 안 지우면
+    // 같은 탭에서 다른 계정으로 로그인한 사람이 앞사람이 있던 방에 자동으로
+    // 들어간다 — 본인은 고른 적 없는 방이다.
+    saveRoom(null);
+    // 새로고침으로 나머지 상태(소켓·대화)를 깨끗이 비운다.
     // state만 지우면 소켓이 옛 세션 쿠키로 붙어 있던 흔적이 남는다.
     location.reload();
   }

@@ -116,7 +116,11 @@ Bulkhead(커넥션 풀을 readPool·writePool·mediaPool 셋으로 격리 — �
 질문 응답을 굶기지 않게), Circuit Breaker(임베딩·클라우드 생성·로컬 생성 각각),
 Graceful Degradation을 직접 구현했음. 병목은 추측하지 않고 부하를 걸어
 측정했고(LLM이 아니라 DB 풀이었음), 각 레이어의 동작을 단위 테스트로 고정했음.
-(`cd server && npm test` — 152개)
+(`cd server && npm test` — 175개)
+
+서버가 내려가는 순간도 같은 기준으로 다뤘음. 종료 신호(SIGTERM)를 받으면 새 연결을
+막고, 진행 중인 답변은 유예 시간 안에서 끝까지 보낸 뒤, 소켓 → DB 풀 순으로 닫음
+(Graceful Shutdown — `server/shutdown.ts`, RELIABILITY 5-2).
 
 조치별 실측(동시 50 연결 · mock LLM 격리): admission control로 풀 대기열 88 → 6,
 회로 오픈으로 장애 중 지연 500 → 190ms(하드 에러 0), 임베딩 캐시 미스 1197ms →
@@ -343,6 +347,7 @@ server/
   origins.ts          오리진 허용 판정 — HTTP·소켓·CSRF 검사가 공유
   admission.ts        동시 처리 상한 + 대기 데드라인 (load shedding)
   breaker.ts          회로 차단기 — 임베딩·클라우드 생성·로컬 생성 세 개
+  shutdown.ts         종료 절차 — 새 연결 차단 → 진행 중 응답 배수 → 소켓·DB 풀 반납
   admin.ts            장애 주입 엔드포인트 보호 (토큰 / 루프백)
   faults.ts           런타임 장애 주입 스위치 (데모용)
   rag/
@@ -368,15 +373,17 @@ server/
   scripts/            부하 테스트, 캐시 벤치, 방어 레이어 시연
   schema.sql
   tsconfig.json       빌드 없음 — Node가 타입을 벗겨 실행, tsc는 검사만
-  *.test.ts           단위 테스트 152개
+  *.test.ts           단위 테스트 175개
                       (RAG 코어·코어 경계·청킹·token bucket·rate limit·breaker
                        ·admission·rooms·imagetype·소켓 페이로드·클라이언트 IP
                        ·오리진 판정·소켓 도배 제한·계정/세션·카카오 어댑터
-                       ·Ollama 스트림·생성기 폴백 체인)
+                       ·Ollama 스트림·생성기 폴백 체인·종료 절차·로그 마스킹)
 web/
   src/
     types.ts          서버와 맞춘 계약 (문서·SSE 이벤트·metrics)
-    api.ts            fetch + SSE 파싱 + 인증 호출 (401 → 로그인 화면 복귀)
+    api.ts            fetch + SSE 읽기 + 인증 호출 (401 → 로그인 화면 복귀)
+    sse.ts            SSE 프레임 파서 — 조각 경계·멀티바이트 분할을 견딤
+                      (테스트 8개, `cd web && npm test`)
     images.ts         이미지 첨부 프런트 유틸 (업로드 → id)
     App.tsx           AuthGate 뒤의 상단 탭 — 문서 Q&A / 실시간 채팅 / 대시보드
     components/       AuthGate(게스트·로그인·가입) / Sidebar(업로드/목록) / Chat

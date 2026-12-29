@@ -9,6 +9,7 @@
 // 있고, 여기는 HTTP와 자원 관리만 남긴다.
 
 import { Router } from "express";
+import { secretEquals } from "../admin.ts";
 import { acquire, release } from "../admission.ts";
 import { engine } from "../composition.ts";
 import { PUBLIC_ONLY } from "../scope.ts";
@@ -73,7 +74,7 @@ async function postCallback(url: string, body: SkillResponse): Promise<void> {
 // 있는지조차 알려줄 이유가 없다.
 router.post(["/skill", "/skill/:token"], async (req, res) => {
   const token = typeof req.params.token === "string" ? req.params.token : "";
-  if (SKILL_TOKEN && token !== SKILL_TOKEN) {
+  if (SKILL_TOKEN && !secretEquals(token, SKILL_TOKEN)) {
     res.status(404).end();
     return;
   }

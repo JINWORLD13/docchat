@@ -118,5 +118,12 @@ create table if not exists sessions (
   expires_at timestamptz not null
 );
 
--- 만료 세션 청소(cleanupSessions)가 훑는 축.
+-- 만료 세션 청소(server/auth.ts의 cleanupAccounts)가 훑는 축.
 create index if not exists sessions_expires_at_idx on sessions (expires_at);
+
+-- "이 사용자의 세션" 축. 두 군데서 쓴다.
+-- 1) 세션이 남지 않은 게스트 계정을 지울 때의 not exists 검사.
+-- 2) users 행을 지울 때 따라 지워질 세션 찾기(on delete cascade). 외래키는
+--    참조하는 쪽에 인덱스를 자동으로 만들어 주지 않아서, 없으면 사용자 한 명을
+--    지울 때마다 sessions 전체를 훑는다.
+create index if not exists sessions_user_id_idx on sessions (user_id);

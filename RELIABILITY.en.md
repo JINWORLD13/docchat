@@ -406,6 +406,57 @@ relevant documents. Error rate 0.
 
 ---
 
+## 5-2. Graceful Shutdown — a deploy doesn't cut a sentence in half
+
+Files: server/shutdown.ts, server/index.ts (bottom)
+
+What I was worried about (P)
+Every layer above is about the time the server is up. But the server goes down on
+every deploy. Without a handler for the termination signal (SIGTERM), Node dies on
+the spot, and an answer that was streaming at that moment stops mid-sentence — to
+the user that is indistinguishable from an outage.
+"Just wait, then exit" wasn't the answer either. When I checked, two kinds of
+connection never close if you only wait.
+- Idle keep-alive connections: the browser holds them open with no request in flight.
+- Upgraded sockets (WebSocket): `server.closeAllConnections()` doesn't count them.
+
+What I decided and why (A)
+I made shutdown an ordered procedure.
+1. Stop accepting new connections (`server.close`) and flip the health check to 503,
+   so the load balancer moves traffic away first.
+2. Wait for in-flight responses up to a grace period (SHUTDOWN_GRACE_MS, default
+   10 s). Meanwhile idle connections are swept closed every 250 ms.
+3. Connections that outlive the grace period are cut. The server tracks its own
+   connections so that WebSockets are cut too.
+4. Wait for work that has no connection (Kakao callbacks), then return the DB pools
+   last. In the other order, the pool is already closed when the final log write
+   is attempted.
+
+The whole procedure has a ceiling as well (SHUTDOWN_TIMEOUT_MS, default 25 s). If a
+step hangs, the process logs which step it was and exits before the platform's
+SIGKILL arrives. A second signal means "now."
+
+I also fixed the side that gets cut. An answer cut after the grace period keeps what
+was already received on screen and appends "connection to the server was lost"
+(before, it just stopped silently). The server records that question as
+"(interrupted)". I only found that this record was missing by actually sending the
+signal — the path where the generator reacts to cancellation by throwing, rather
+than by ending quietly, skipped the log.
+
+Result (R)
+Locally, I slowed the mock generator to 2.5 s per chunk (MOCK_CHUNK_DELAY_MS), cut
+the grace period to 3 s, and sent SIGTERM in the middle of a 7.5 s answer.
+
+| Situation | Result |
+|---|---|
+| Signal with 2 s of the answer left | Waited 2.0 s, answer completed, exit code 0, query log written normally |
+| Signal with 4.5 s of the answer left | One more chunk delivered during the 3 s grace, then cut. Screen keeps the partial answer plus a notice; the log says "(interrupted)" |
+| Connections but no answer in flight (WebSocket included) | Exited within 0.1 s |
+
+In both cases where an answer was in flight, zero DB connections were left after exit.
+
+---
+
 ## 6. Optimizations on the prevention side (question path)
 
 ### Embedding cache (server/cache.ts)
@@ -451,7 +502,7 @@ once. (Prometheus + Grafana in production.)
 ```bash
 cd server                     # there's no package.json at the root. Everything below is relative to server/
 
-# all unit tests (152)
+# all unit tests (175)
 npm test
 
 # cache effect (real Gemini)
@@ -480,7 +531,7 @@ k6 or Artillery. The server has no build step. Node strips the types and runs
 `node index.ts` directly, and `tsc` is only a checker (`npm run typecheck`). The
 paths in the commands above are the source paths.
 
-### What I pinned with tests rather than measurements (152)
+### What I pinned with tests rather than measurements (175)
 
 A measurement only shows "this is the number right now"; it doesn't guarantee the
 behavior is still the same in the next commit. So when each layer should fire is
@@ -489,13 +540,13 @@ pinned by unit tests.
 | File | Count | What it pins |
 |---|---|---|
 | realtime/rooms.test.ts | 31 | No ghost users, empty rooms cleaned up, history capped at 50, room isolation, no unbounded room growth, the same nickname still can't delete someone else's |
-| rag/engine.test.ts | 13 | The question → event flow — the refusal gate (image exception included), sources-first delivery, degrade. Fake ports, no DB or API |
+| rag/engine.test.ts | 15 | The question → event flow — the refusal gate (image exception included), sources-first delivery, degrade, a question the user walked away from is still logged as "(interrupted)". Fake ports, no DB or API |
 | kakao.test.ts | 11 | Skill payload shape checks, time-budget collection (complete/partial), response assembly — with fake events alone |
-| auth.test.ts | 11 | Password verification returns true/false on any input without throwing (so a 401 can't become a 500), dummy hash shape, cookie parsing, the login gate, destroy shape checks |
+| auth.test.ts | 12 | Password verification returns true/false on any input without throwing (so a 401 can't become a 500), hashing doesn't block the event loop, dummy hash shape, cookie parsing, the login gate, destroy shape checks |
 | breaker.test.ts | 12 | Circuit opens at the threshold, recovers after cooldown, only one trial request while half-open, an abandoned trial returns its token (so the circuit can't stay open forever) without being counted as a failure, half-open exposed as state |
 | tokenbucket.test.ts | 8 | The algorithm itself — burst tolerance, token refill, per-key isolation, drop/sweep reclamation |
 | imagetype.test.ts | 8 | Upload format detection — disguised SVG and HTML rejected, doesn't blow up on truncated files |
-| clientip.test.ts | 8 | Picking the real IP behind a proxy — which way it breaks when the hop count is wrong |
+| clientip.test.ts | 10 | Picking the real IP behind a proxy — which way it breaks when the hop count is wrong; the Cloudflare-written IP is trusted on Render only |
 | origins.test.ts | 8 | Other origins blocked, same origin (our own screen, deployed together) allowed |
 | realtime/ratelimit.test.ts | 7 | Flood budget doesn't come back after disconnect and reconnect, cap on concurrent connections per IP, cap on handshake attempts |
 | admission.test.ts | 6 | Concurrency cap, immediate rejection when the queue overflows, the wait deadline |
@@ -505,6 +556,9 @@ pinned by unit tests.
 | ratelimit.test.ts | 4 | Whether that algorithm is attached to HTTP correctly — 429, Retry-After header, IP as the key |
 | chunk.test.ts | 3 | Document splitting |
 | rag/boundary.test.ts | 3 | That the core (rag/) imports no express, pg, or genai — testing the boundary itself |
+| shutdown.test.ts | 12 | The shutdown procedure — step order, later steps still run when one fails, the overall ceiling, a second signal exits at once, in-flight responses finish while ones past the grace period are cut (WebSockets included), idle keep-alive doesn't hold shutdown up |
+| gemini.mock.test.ts | 3 | The mock generator reacts to cancellation immediately, even while waiting between chunks — the premise of the shutdown and cancellation tests |
+| mask.test.ts | 3 | Masking contact details and numbers before logging — ordinary numbers in documents are left alone |
 
 The last three files listed here (clientip, origins, realtime/ratelimit) were added
 later, and for the same reason — all three are places where behavior this document
@@ -753,6 +807,7 @@ Two things worth flagging:
 | fields and parts limits on multer | One request that pushed memory 130 → 300MB now gets an immediate 400 |
 | Nickname split from the authorization identity | Typing someone else's name to delete their room and images is closed |
 | Graceful degradation on failure | Sources returned even with the LLM dead, error rate 0 |
+| Shutdown as an ordered procedure (graceful shutdown) | An answer in flight during a deploy finishes if it fits the grace period; otherwise the partial answer stays with a notice and the log says "(interrupted)". With no answer in flight, exit within 0.1 s |
 | Question embedding cache | Repeated questions 1197ms → 0.05ms |
 | Log writes moved to the background | p99 2794 → 1606ms (-42%) |
-| Injecting the clock in tests | Deterministic without waiting; layer behavior pinned by 152 tests |
+| Injecting the clock in tests | Deterministic without waiting; layer behavior pinned by 175 tests |

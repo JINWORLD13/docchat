@@ -467,12 +467,13 @@ not absolute values.
 
 Tests
 
-152 unit tests passing (`npm test`). Focused on pure logic that runs with no external
-dependencies.
+175 unit tests passing (`npm test`). Focused on pure logic that runs with no external
+dependencies. On the frontend the SSE parser is split out as a pure module and pinned
+by 8 tests (`cd web && npm test`).
 
 | Target | Count | What it verifies |
 |---|---|---|
-| RAG core (question → events) | 13 | Refusal, sources-first delivery, degrade, logging — verified with fake ports plugged in, no DB or API |
+| RAG core (question → events) | 15 | Refusal, sources-first delivery, degrade, logging (a question the user walked away from is logged as "(interrupted)") — verified with fake ports plugged in, no DB or API |
 | Core boundary | 3 | That the core (rag/) imports no express, pg, or genai |
 | Chunking | 3 | Short text is 1 chunk, long text splits with overlap, the overlapping region matches |
 | Rate Limiter | 4 | Capacity passes, the excess gets 429, per-IP isolation, tokens refill over time |
@@ -480,15 +481,18 @@ dependencies.
 | Circuit Breaker | 12 | Opens at the threshold, counter resets on success, recovers after cooldown, only one trial request while half-open, an abandoned trial returns its token without being counted as a failure |
 | Generator fallback chain | 8 | When the circuit counts success (only once the stream is consumed to the end), fallback boundary is "before the first chunk" only, a trial cut off mid-stream does not leave the circuit open forever |
 | Admission Control | 6 | Passes up to the cap, yields to the queue, immediate rejection when the queue is full, wait deadline |
-| Accounts & sessions | 11 | Password verification returns true/false on any input without throwing, dummy hash shape, cookie parsing, the login gate (401), destroy shape checks |
+| Accounts & sessions | 12 | Password verification returns true/false on any input without throwing, hashing doesn't block the event loop, dummy hash shape, cookie parsing, the login gate (401), destroy shape checks |
 | Chat room management | 31 | Removed from the list on leave (no ghost users), empty rooms cleaned up (no memory leak), history capped at 50, rooms isolated, no unbounded room growth, same nickname still can't delete someone else's, a message to a nonexistent room doesn't resurrect it |
 | Socket payload defense | 6 | Handlers survive payloads that arrive as null, a number, or an empty object |
 | Upload format detection | 8 | png/jpg/gif/webp identified from the leading bytes, extension decided by content and not filename, SVG and HTML disguises rejected, doesn't blow up on empty or truncated files |
-| Client IP decision | 8 | Picking the real IP behind a proxy — with 0 hops everyone collapses into one IP, with too many the header is trusted and gets bypassed |
+| Client IP decision | 10 | Picking the real IP behind a proxy — with 0 hops everyone collapses into one IP, with too many the header is trusted and gets bypassed |
 | Origin decision | 8 | Other sites blocked, same origin (our own screen, deployed together) allowed, suffix spoofing rejected |
 | Socket flood limit | 7 | Budget doesn't come back after disconnect and reconnect, cap on concurrent connections per IP, cap on handshake attempts |
 | Kakao adapter | 11 | Skill payload shape checks, time-budget collection (complete/partial), response assembly — with fake events alone |
 | Ollama adapter | 5 | Parsing the local generation stream, distinguishing errors |
+| Shutdown procedure (graceful shutdown) | 12 | Step order, later steps still run when one fails, the overall ceiling, a second signal exits at once, in-flight responses finish while ones past the grace period are cut (WebSockets included), idle keep-alive doesn't hold shutdown up |
+| Mock generator cancellation | 3 | Reacts to cancellation immediately even while waiting between chunks — the premise of the shutdown and cancellation tests |
+| Log masking | 3 | Contact details and numbers are masked; ordinary numbers in documents are left alone |
 
 The defense layers are this project's central claim, so the claimed behavior is
 pinned by tests. Token Bucket takes the clock as an argument (`take(key, now)`), so
@@ -628,7 +632,7 @@ cd web && npm install && npm run dev   # http://localhost:5173
 Tests and the dashboard demo:
 
 ```bash
-cd server && npm test                # 152 unit tests
+cd server && npm test                # 175 unit tests
 cd server && npm run typecheck       # tsc only checks (no build output)
 cd server && npm run start:demo      # mock LLM mode — fault injection demo on the dashboard
 ```

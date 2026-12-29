@@ -7,7 +7,7 @@ import {
   type DragEvent,
   type FormEvent,
 } from "react";
-import { MAX_IMAGE_BYTES, streamChat, uploadChatImage } from "../api";
+import { MAX_IMAGE_BYTES, describeFailure, streamChat, uploadChatImage } from "../api";
 import { readDimensions } from "../images";
 import Message, { type AssistantMessage, type ChatItem } from "./Message";
 
@@ -66,11 +66,38 @@ export default function Chat({ hasDocuments, active }: Props) {
   // (handleScroll 주석 참고).
   const prevTopRef = useRef(0);
 
-  // 화면을 떠나면 진행 중인 답변을 끊는다.
+  // 이 화면이 만든 object URL 전부. 떠날 때 한꺼번에 놓아주려고 적어둔다.
+  //
+  // object URL은 revoke하기 전까지 원본 파일(최대 2MB)을 메모리에 붙잡는다.
+  // 미리보기는 바꾸거나 지울 때 놓아주지만, 보낸 말풍선이 쓰는 URL은 대화가
+  // 화면에 있는 동안 살아 있어야 해서 그때는 놓을 수 없다. 그 URL들을 놓아줄
+  // 시점은 화면이 사라질 때(로그아웃·세션 만료) 한 번뿐인데, 그 자리가 비어
+  // 있어서 보낸 사진만큼의 메모리가 탭을 닫을 때까지 남았다.
+  const objectUrls = useRef(new Set<string>());
+  // 첨부 요청의 순번. 크기를 재는 동안 다른 파일을 또 고르면 앞의 것은 버린다.
+  const attachSeq = useRef(0);
+
+  function makeObjectUrl(file: File): string {
+    const url = URL.createObjectURL(file);
+    objectUrls.current.add(url);
+    return url;
+  }
+
+  function dropObjectUrl(url: string): void {
+    URL.revokeObjectURL(url);
+    objectUrls.current.delete(url);
+  }
+
+  // 화면을 떠나면 진행 중인 답변을 끊고, 붙잡고 있던 이미지를 놓는다.
   // 탭 전환으로는 이 정리 함수가 돌지 않는다(숨겨질 뿐 언마운트가 아니다) —
   // 그게 이 화면을 숨겨서 살려두는 이유다.
   useEffect(() => {
-    return () => abortRef.current?.abort();
+    const urls = objectUrls.current;
+    return () => {
+      abortRef.current?.abort();
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.clear();
+    };
   }, []);
 
   // 숨어 있는 동안에는 scrollHeight도 clientHeight도 0이라 scrollToBottom이
@@ -149,20 +176,25 @@ export default function Chat({ hasDocuments, active }: Props) {
       return;
     }
 
+    // 크기를 재는 건 비동기다. 그 사이에 다른 파일을 또 고르면(붙여넣기를 연달아
+    // 하는 경우) 두 요청이 겹치고, 늦게 끝난 쪽이 미리보기를 차지한다 — 그게
+    // 나중에 고른 파일이라는 보장이 없다. 순번을 매겨 마지막 것만 반영한다.
+    const seq = ++attachSeq.current;
     try {
       const { width, height } = await readDimensions(file);
+      if (seq !== attachSeq.current) return;
       // 바꿔치기한 경우, 이전 미리보기 URL은 이제 아무도 안 본다.
       // (보낸 메시지가 들고 있는 URL은 여기 오지 않는다 — 보낼 때 attachment를
       //  비우므로, 이 시점의 attachment는 언제나 안 보낸 첨부다)
-      if (attachment) URL.revokeObjectURL(attachment.url);
-      setAttachment({ file, url: URL.createObjectURL(file), width, height });
+      if (attachment) dropObjectUrl(attachment.url);
+      setAttachment({ file, url: makeObjectUrl(file), width, height });
     } catch {
-      setAttachError("브라우저가 읽을 수 없는 이미지예요.");
+      if (seq === attachSeq.current) setAttachError("브라우저가 읽을 수 없는 이미지예요.");
     }
   }
 
   function removeAttachment(): void {
-    if (attachment) URL.revokeObjectURL(attachment.url);
+    if (attachment) dropObjectUrl(attachment.url);
     setAttachment(null);
   }
 
@@ -228,7 +260,12 @@ export default function Chat({ hasDocuments, active }: Props) {
       // 된다 (realtime/Room.tsx의 sendImage와 같은 순서).
       let imageId: string | undefined;
       if (attached) {
-        const { id } = await uploadChatImage(attached.file, attached.width, attached.height);
+        const { id } = await uploadChatImage(
+          attached.file,
+          attached.width,
+          attached.height,
+          controller.signal // 올리는 중에 취소하면 업로드도 끊는다
+        );
         imageId = id;
       }
 
@@ -250,8 +287,15 @@ export default function Chat({ hasDocuments, active }: Props) {
     } catch (err) {
       // 내가 끊은 것은 오류가 아니다. 취소했다고 빨간 메시지를 남기지 않는다.
       if (!controller.signal.aborted) {
-        const text = err instanceof Error ? err.message : "요청에 실패했습니다.";
-        patchLast((m) => ({ ...m, content: text, error: true }));
+        const text = describeFailure(err, "요청에 실패했습니다.");
+        // 이미 받은 답은 지우지 않는다. 연결이 도중에 끊긴 경우(서버 재시작 등)
+        // 여기로 오는데, 오류 문구로 덮어쓰면 읽고 있던 앞부분까지 사라진다.
+        // 받은 데까지는 남기고 그 아래에 끊겼다는 사실만 덧붙인다.
+        patchLast((m) => ({
+          ...m,
+          content: m.content ? `${m.content}\n\n(${text})` : text,
+          error: true,
+        }));
       }
     } finally {
       abortRef.current = null;

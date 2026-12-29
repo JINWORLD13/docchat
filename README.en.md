@@ -136,7 +136,12 @@ so image fetches don't starve question answering), Circuit Breaker (one each for
 embedding, cloud generation, and local generation), and Graceful Degradation
 myself. I didn't guess at the bottleneck; I put load on it and measured (it was the
 DB pool, not the LLM), and pinned each layer's behavior with unit tests.
-(`cd server && npm test` — 152 of them)
+(`cd server && npm test` — 175 of them)
+
+The moment the server goes down is held to the same standard. On SIGTERM it stops
+accepting connections, lets in-flight answers finish within a grace period, then
+closes sockets and DB pools in that order (graceful shutdown — `server/shutdown.ts`,
+RELIABILITY 5-2).
 
 Measured per measure (50 concurrent connections, LLM mocked out): admission
 control cut the pool queue 88 → 6; an open circuit cut mid-outage latency
@@ -409,6 +414,8 @@ server/
   origins.ts          origin allow decision — shared by HTTP, socket, CSRF checks
   admission.ts        concurrency cap + wait deadline (load shedding)
   breaker.ts          circuit breakers — embedding, cloud generation, local generation
+  shutdown.ts         shutdown procedure — refuse new connections → drain in-flight
+                      responses → release sockets and DB pools
   admin.ts            protection for the fault-injection endpoint (token / loopback)
   faults.ts           runtime fault-injection switches (for the demo)
   rag/
@@ -434,16 +441,19 @@ server/
   scripts/            load test, cache bench, defense layer demo
   schema.sql
   tsconfig.json       no build — Node strips types and runs, tsc only checks
-  *.test.ts           152 unit tests
+  *.test.ts           175 unit tests
                       (RAG core · core boundary · chunking · token bucket · rate limit
                        · breaker · admission · rooms · imagetype · socket payloads
                        · client IP · origin decision · socket flood limit
                        · accounts/sessions · Kakao adapter · Ollama stream
-                       · generator fallback chain)
+                       · generator fallback chain · shutdown procedure
+                       · log masking)
 web/
   src/
     types.ts          contract matched to the server (documents · SSE events · metrics)
-    api.ts            fetch + SSE parsing + auth calls (401 → back to the login screen)
+    api.ts            fetch + SSE reading + auth calls (401 → back to the login screen)
+    sse.ts            SSE frame parser — survives any chunk boundary and split
+                      multibyte characters (8 tests, `cd web && npm test`)
     images.ts         image-attachment frontend util (upload → id)
     App.tsx           top tabs behind AuthGate — document Q&A / real-time chat / dashboard
     components/       AuthGate (guest·login·sign-up) / Sidebar (upload/list) / Chat

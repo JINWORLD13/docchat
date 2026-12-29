@@ -15,13 +15,20 @@ import type { Request, RequestHandler } from "express";
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
 
-// 길이가 다르면 timingSafeEqual이 예외를 던지므로 먼저 거른다.
-// 비교 자체는 타이밍 공격을 막기 위해 상수 시간 비교를 쓴다.
-function tokenMatches(given: string | undefined): boolean {
-  const a = Buffer.from(given || "", "utf8");
-  const b = Buffer.from(ADMIN_TOKEN, "utf8");
+// 비밀값 비교. 길이가 다르면 timingSafeEqual이 예외를 던지므로 먼저 거른다.
+// 비교 자체는 타이밍 공격을 막기 위해 상수 시간 비교를 쓴다(===는 처음 다른
+// 글자에서 멈추므로, 걸린 시간이 "앞에서 몇 글자가 맞았는지"를 흘린다).
+// 토큰을 맞춰 보는 곳은 전부 이 함수를 쓴다 — 카카오 스킬 URL의 토큰도 같다
+// (routes/kakao.ts). 한 곳만 ===로 남으면 그 한 곳이 기준이 된다.
+export function secretEquals(given: string, secret: string): boolean {
+  const a = Buffer.from(given, "utf8");
+  const b = Buffer.from(secret, "utf8");
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
+}
+
+function tokenMatches(given: string | undefined): boolean {
+  return secretEquals(given || "", ADMIN_TOKEN);
 }
 
 // 실제 TCP 피어 주소를 본다.

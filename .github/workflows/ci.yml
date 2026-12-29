@@ -36,7 +36,7 @@ jobs:
         working-directory: server
 
   web:
-    name: 프런트 (타입 검사 · 린트 · 빌드)
+    name: 프런트 (타입 검사 · 린트 · 테스트 · 빌드)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +50,10 @@ jobs:
       - run: npx tsc -b
         working-directory: web
       - run: npx oxlint
+        working-directory: web
+      # 화면 없이 도는 순수 로직(SSE 파서)만 테스트한다. 브라우저도 번들러도
+      # 필요 없어 서버 테스트와 같은 러너(node --test)로 돈다.
+      - run: npm test
         working-directory: web
       # 빌드까지 도는 이유: 타입 검사만으로는 번들 단계에서 나는 문제
       # (import 경로, 환경변수 참조)를 못 잡는다. 배포가 하는 일과 같은 것을 한다.

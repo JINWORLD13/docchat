@@ -26,28 +26,49 @@ import {
   verifyPassword,
 } from "./auth.ts";
 
-test("맞는 비밀번호는 통과하고 틀린 비밀번호는 막는다", () => {
-  const stored = hashPassword("correct-horse-battery");
-  assert.equal(verifyPassword("correct-horse-battery", stored), true);
-  assert.equal(verifyPassword("correct-horse-batterz", stored), false);
+test("맞는 비밀번호는 통과하고 틀린 비밀번호는 막는다", async () => {
+  const stored = await hashPassword("correct-horse-battery");
+  assert.equal(await verifyPassword("correct-horse-battery", stored), true);
+  assert.equal(await verifyPassword("correct-horse-batterz", stored), false);
 });
 
-test("같은 비밀번호라도 저장된 해시는 매번 다르다 (소금)", () => {
+test("해시 계산이 이벤트 루프를 세우지 않는다", async () => {
+  // 동기 scrypt였을 때는 아래 타이머가 한 번도 못 돌았다 — 해시가 끝날 때까지
+  // 같은 스레드의 답변 스트림과 채팅 소켓이 전부 멈춘다는 뜻이다.
+  // 계산이 스레드풀로 나가면 그 사이에도 타이머(= 다른 요청의 처리)가 돈다.
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks++;
+  }, 1);
+  try {
+    const stored = await hashPassword("event-loop");
+    await Promise.all([
+      verifyPassword("event-loop", stored),
+      verifyPassword("wrong", stored),
+      verifyPassword("event-loop", DUMMY_PASSWORD_HASH),
+    ]);
+  } finally {
+    clearInterval(timer);
+  }
+  assert.ok(ticks > 0, "해시를 계산하는 동안 이벤트 루프가 돌아야 한다");
+});
+
+test("같은 비밀번호라도 저장된 해시는 매번 다르다 (소금)", async () => {
   // 무지개표 공격을 무력화하는 근거. 둘 다 각자의 소금으로 검증되어야 한다.
-  const a = hashPassword("same-password");
-  const b = hashPassword("same-password");
+  const a = await hashPassword("same-password");
+  const b = await hashPassword("same-password");
   assert.notEqual(a, b);
-  assert.equal(verifyPassword("same-password", a), true);
-  assert.equal(verifyPassword("same-password", b), true);
+  assert.equal(await verifyPassword("same-password", a), true);
+  assert.equal(await verifyPassword("same-password", b), true);
 });
 
-test("게스트 계정(빈 해시)은 어떤 비밀번호로도 로그인되지 않는다", () => {
+test("게스트 계정(빈 해시)은 어떤 비밀번호로도 로그인되지 않는다", async () => {
   // schema.sql: 게스트의 password_hash는 빈 문자열이다.
-  assert.equal(verifyPassword("", ""), false);
-  assert.equal(verifyPassword("아무거나", ""), false);
+  assert.equal(await verifyPassword("", ""), false);
+  assert.equal(await verifyPassword("아무거나", ""), false);
 });
 
-test("해시 모양이 아닌 값에도 예외 없이 거짓을 준다 (401이 500이 되지 않게)", () => {
+test("해시 모양이 아닌 값에도 예외 없이 거짓을 준다 (401이 500이 되지 않게)", async () => {
   // 여기가 회귀 지점이다. 예전에는 길이가 안 맞는 값에서 timingSafeEqual이
   // RangeError를 던졌고, 그게 라우트를 뚫고 나가 500이 됐다.
   // 검증 함수는 무엇을 받든 참/거짓으로만 답해야 한다.
@@ -61,18 +82,18 @@ test("해시 모양이 아닌 값에도 예외 없이 거짓을 준다 (401이 5
     "a:b:c",
   ]) {
     assert.equal(
-      verifyPassword("아무 비밀번호", broken),
+      await verifyPassword("아무 비밀번호", broken),
       false,
       `${JSON.stringify(broken)}에서 예외가 나거나 참이 되면 안 된다`
     );
   }
 });
 
-test("더미 해시는 진짜 해시와 모양이 같다 (검증 경로가 갈리지 않게)", () => {
+test("더미 해시는 진짜 해시와 모양이 같다 (검증 경로가 갈리지 않게)", async () => {
   // 없는 아이디의 응답 시간을 맞추려면 더미도 진짜와 같은 길을 지나야 한다.
   // 모양이 다르면 앞의 검사에 먼저 걸려 scrypt를 건너뛰고, 그 차이가 곧
   // "그 아이디는 없다"는 신호가 된다.
-  const real = hashPassword("무엇이든");
+  const real = await hashPassword("무엇이든");
   const [realSalt, realHash] = real.split(":");
   const [dummySalt, dummyHash] = DUMMY_PASSWORD_HASH.split(":");
 
@@ -81,8 +102,8 @@ test("더미 해시는 진짜 해시와 모양이 같다 (검증 경로가 갈�
   assert.ok(dummySalt.length > 0, "소금이 비어 있으면 모양 검사에서 먼저 걸린다");
 
   // 그러면서도 어떤 비밀번호와도 맞지 않아야 한다.
-  assert.equal(verifyPassword("", DUMMY_PASSWORD_HASH), false);
-  assert.equal(verifyPassword("guess", DUMMY_PASSWORD_HASH), false);
+  assert.equal(await verifyPassword("", DUMMY_PASSWORD_HASH), false);
+  assert.equal(await verifyPassword("guess", DUMMY_PASSWORD_HASH), false);
 });
 
 test("쿠키 헤더에서 세션 토큰만 꺼낸다", () => {

@@ -7,6 +7,7 @@ import type {
   Me,
   MetricsResponse,
 } from "./types";
+import { createSseParser } from "./sse";
 
 const BASE = "/api";
 
@@ -174,17 +175,22 @@ export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 
 // 업로드는 URL이 아니라 id만 돌려받는다. 주소는 서버가 만든다 —
 // 클라이언트가 주소를 정할 수 있으면 임의의 주소를 방 전체에 뿌릴 수 있다.
+//
+// signal: 올리는 도중에 그만두면(질문 취소·화면 이탈) 업로드도 끊는다. 2MB는
+// 느린 망에서 몇 초가 걸리는데, 그 사이의 취소가 업로드를 못 멈추면 아무도
+// 쓰지 않을 이미지가 끝까지 올라가 DB에 남는다.
 export async function uploadChatImage(
   file: File,
   width: number,
-  height: number
+  height: number,
+  signal?: AbortSignal
 ): Promise<{ id: string }> {
   const form = new FormData();
   form.append("image", file);
   form.append("width", String(width));
   form.append("height", String(height));
 
-  const res = await fetch(`${BASE}/chat/image`, { method: "POST", body: form });
+  const res = await fetch(`${BASE}/chat/image`, { method: "POST", body: form, signal });
   checkSession(res);
   if (!res.ok) throw new Error(await errorMessage(res, "이미지 업로드에 실패했습니다."));
   return readJson<{ id: string }>(res);
@@ -192,10 +198,41 @@ export async function uploadChatImage(
 
 // --- 대시보드(부하·장애 대응 시연) ---
 
-export async function fetchMetrics(): Promise<MetricsResponse> {
-  const res = await fetch(`${BASE}/metrics`);
-  if (!res.ok) throw new Error("metrics 실패");
-  return readJson<MetricsResponse>(res);
+// 지표 요청 하나가 기다릴 수 있는 최대 시간.
+const METRICS_TIMEOUT_MS = 4000;
+
+// signal: 화면을 떠나면 진행 중인 요청을 끊는다(Dashboard.tsx).
+//
+// 타임아웃을 여기서 거는 이유: 대시보드는 응답이 겹치지 않게 "앞 요청이 끝나야
+// 다음 요청을 보낸다". 그런데 서버가 연결만 받고 답을 안 하면(이벤트 루프가
+// 막혔거나 중간 프록시가 삼킨 경우) fetch는 실패도 성공도 하지 않아서, 그 한
+// 건이 폴링 전체를 영원히 세운다. 화면에는 마지막 값이 그대로 남으니 "멈췄다"와
+// "조용하다"가 구분되지 않는다 — 이 화면이 가장 피해야 하는 상태다.
+// 상한을 두면 그 요청이 오류로 끝나고, 화면은 "연결하지 못했습니다"로 넘어간다.
+//
+// AbortSignal.any/timeout으로 한 줄에 쓸 수도 있지만 직접 엮는다. any는 비교적
+// 최근에 들어온 API라(Safari 17.4), 없는 브라우저에서는 호출 자체가 예외가 되어
+// 대시보드가 "연결 실패"만 보여주게 된다. 타이머 하나면 어디서나 똑같이 돈다.
+export async function fetchMetrics(signal?: AbortSignal): Promise<MetricsResponse> {
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort(signal?.reason);
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("응답 시간 초과", "TimeoutError")),
+    METRICS_TIMEOUT_MS
+  );
+
+  try {
+    const res = await fetch(`${BASE}/metrics`, { signal: controller.signal });
+    if (!res.ok) throw new Error(`metrics ${res.status}`);
+    // return await — 본문을 다 읽을 때까지 타이머를 살려 둔다. 헤더만 오고
+    // 본문이 멈추는 경우도 같은 "답이 안 온다"이기 때문이다.
+    return await readJson<MetricsResponse>(res);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 // 관리자 엔드포인트는 서버에서 보호된다(server/admin.ts).
@@ -321,22 +358,47 @@ export async function streamChat(
   if (!res.body) throw new Error("스트림을 열 수 없습니다.");
 
   const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+  // 바이트 조각을 이벤트로 자르는 일은 파서가 한다(sse.ts — 조각의 경계와
+  // 이벤트의 경계가 다르다는 것만 다루는 순수 함수라 따로 테스트한다).
+  const parser = createSseParser();
+  // 서버가 "여기까지가 답이다"라고 말해줬는가. 정상 종료는 반드시 done·refusal·
+  // error 중 하나로 끝난다(server/rag/engine.ts).
+  let settled = false;
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
 
-    // 이벤트는 빈 줄(\n\n)로 구분된다. 마지막 조각은 아직 미완성일 수 있어 남겨둔다.
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() ?? "";
-
-    for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith("data:")) continue;
-      dispatch(JSON.parse(line.slice(5)) as ChatEvent, handlers);
+      for (const data of parser.push(value)) {
+        const event = JSON.parse(data) as ChatEvent;
+        if (event.type === "done" || event.type === "refusal" || event.type === "error") {
+          settled = true;
+        }
+        dispatch(event, handlers);
+      }
     }
+  } finally {
+    // 어떻게 나오든(정상 종료·취소·파싱 실패·핸들러 예외) 본문을 놓는다.
+    // 루프만 빠져나오면 연결은 열린 채 남고, 서버는 떠난 줄 모르고 답변을
+    // 끝까지 만든다 — 처리 슬롯 하나가 아무도 안 읽는 응답에 묶인다.
+    void reader.cancel().catch(() => undefined);
   }
+
+  // 마무리 이벤트 없이 본문이 끝났다 = 답변이 도중에 끊겼다(서버 재시작,
+  // 중간 프록시의 연결 종료). 조용히 돌아가면 화면에는 문장 중간에서 멈춘 답이
+  // 완성된 답처럼 남는다. 끊겼다는 사실을 부르는 쪽에 알린다.
+  if (!settled && !signal?.aborted) {
+    throw new Error("답변이 중간에 끊겼어요. 다시 질문해주세요.");
+  }
+}
+
+// 요청 실패를 사용자에게 보여줄 문구로 바꾼다.
+//
+// fetch는 서버에 닿지 못하면 TypeError를 던지는데, 그 문구는 브라우저마다
+// 다르고("Failed to fetch", "Load failed", "network error") 전부 영어다.
+// 그대로 말풍선에 넣으면 무슨 일인지 알 수 없다.
+export function describeFailure(err: unknown, fallback: string): string {
+  if (err instanceof TypeError) return "서버와 연결이 끊겼어요. 잠시 후 다시 시도해주세요.";
+  return err instanceof Error ? err.message : fallback;
 }

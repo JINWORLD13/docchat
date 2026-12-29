@@ -22,7 +22,13 @@ interface Props {
 export default function LiveChat({ me }: Props) {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [room, setRoom] = useState<string | null>(loadRoom);
+  // 방 안에서 받은 경고(도배 제한 등). 사용자가 눌러서 닫는다.
   const [error, setError] = useState<string | null>(null);
+  // 연결 자체의 실패. 위와 나눠 둔 이유는 사라지는 조건이 달라서다 — 이건 다시
+  // 연결되면 저절로 없어져야 한다. 한 칸에 섞어 두면 재연결 때 지울 수 없다
+  // (방금 받은 경고까지 같이 지워지므로). 그래서 예전엔 안 지웠고, 복구된 뒤에도
+  // 연결 오류 문구가 화면에 남았다.
+  const [connectError, setConnectError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // 지금 서버에 붙어 있나. 끊긴 걸 화면이 모르면, 보낸 메시지가 조용히 사라진다.
   const [connected, setConnected] = useState(socket.connected);
@@ -56,6 +62,9 @@ export default function LiveChat({ me }: Props) {
     // socket.data.room이 비어 있다), 재입장은 여전히 여기서 해야 한다.
     const onConnect = () => {
       setConnected(true);
+      // 연결에 실패했다는 문구는 다시 붙는 순간 지운다. 안 지우면 복구된 뒤에도
+      // 화면 한쪽에 "연결하지 못했어요"가 계속 남아, 지금 상태와 반대말을 한다.
+      setConnectError(null);
       if (roomRef.current) socket.emit("join", { room: roomRef.current });
     };
 
@@ -79,7 +88,16 @@ export default function LiveChat({ me }: Props) {
         notifySessionExpired();
         return;
       }
-      setError(err.message || "연결에 실패했어요.");
+      // connect_error는 두 가지가 섞여 온다.
+      // - 서버가 사유를 붙여 거절한 것(code가 있다): 문구가 사용자에게 하는 말이다.
+      // - 서버에 닿지도 못한 것(전송 실패): 문구가 "xhr poll error" 같은 라이브러리
+      //   내부 용어라 그대로 보여줄 수 없다. socket.io가 알아서 다시 시도하는
+      //   중이므로 그 사실을 우리 말로 알린다.
+      setConnectError(
+        data?.code
+          ? err.message || "연결이 거절됐어요."
+          : "서버에 연결하지 못했어요. 다시 시도하는 중이에요."
+      );
     };
 
     socket.on("connect", onConnect);
@@ -157,14 +175,20 @@ export default function LiveChat({ me }: Props) {
           authorId={me.id}
           room={room}
           connected={connected}
-          error={error}
-          onDismissError={() => setError(null)}
+          error={error ?? connectError}
+          onDismissError={() => {
+            setError(null);
+            setConnectError(null);
+          }}
           onLeave={leaveRoom}
         />
       ) : (
         <div className="live-empty">
           {!connected && (
-            <div className="chat-offline">서버와 연결이 끊겼어요. 다시 연결하는 중…</div>
+            // 이유를 알면(서버가 사유를 붙여 거절했으면) 그 이유를, 모르면 상태만 말한다.
+            <div className="chat-offline">
+              {connectError ?? "서버와 연결이 끊겼어요. 다시 연결하는 중…"}
+            </div>
           )}
           <p className="live-empty-title">방을 고르거나 새로 만들어주세요.</p>
           <p className="live-empty-sub">

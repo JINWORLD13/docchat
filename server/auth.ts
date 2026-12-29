@@ -10,7 +10,7 @@
 // 쓰이지 않는 무게다. 의존성 하나는 공짜가 아니다(버전·취약점·타입을 따라다녀야
 // 한다) — imagetype.ts가 magic bytes를 직접 읽는 것과 같은 판단.
 
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import NodeCache from "node-cache";
 import type { Request, RequestHandler, Response } from "express";
 import { readPool, writePool } from "./db.ts";
@@ -24,21 +24,38 @@ import { readPool, writePool } from "./db.ts";
 
 const KEY_LEN = 64;
 
-export function hashPassword(password: string): string {
+// scryptSync가 아니라 비동기 scrypt를 쓴다.
+//
+// scrypt는 "일부러 느린" 함수라 한 번에 수십 ms가 든다. 동기 버전은 그 시간
+// 내내 이벤트 루프를 세워 두는데, 이 프로세스는 로그인만 하는 게 아니라 같은
+// 스레드에서 답변 스트림(SSE)과 채팅 소켓을 전부 나른다. 즉 누군가 로그인할
+// 때마다 접속자 전원의 글자와 메시지가 그만큼 멈춘다. 로그인 시도 제한이 있어도
+// "제한 안에서 꾸준히 두드리는 것"만으로 전체를 버벅이게 만들 수 있다.
+// 비동기 버전은 계산을 libuv 스레드풀로 보내므로 이벤트 루프는 계속 돈다.
+function derive(password: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, KEY_LEN, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+}
+
+export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16).toString("hex");
-  const hash = scryptSync(password, salt, KEY_LEN).toString("hex");
+  const hash = (await derive(password, salt)).toString("hex");
   // 소금을 해시와 같이 보관한다. 소금은 비밀이 아니다 — 목적은 "같은 비밀번호가
   // 같은 해시가 되는 것"을 막아 무지개표(사전) 공격을 무력화하는 것뿐이다.
   return `${salt}:${hash}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [salt, expected] = stored.split(":");
   // 게스트 계정의 password_hash는 빈 값이다(schema.sql). 어떤 비밀번호로도
   // 로그인될 수 없어야 하므로 모양이 아니면 즉시 거짓.
   if (!salt || !expected) return false;
 
-  const actual = scryptSync(password, salt, KEY_LEN).toString("hex");
+  const actual = (await derive(password, salt)).toString("hex");
   // === 비교는 다른 글자가 나오는 순간 멈춰서, 응답 시간이 "앞에서 몇 글자나
   // 맞았는지"를 흘린다. 길이가 같은 hex 두 개를 상수 시간으로 비교한다.
   //
@@ -258,8 +275,32 @@ export async function destroySession(token: string): Promise<void> {
 // 만료 세션 청소. 지우는 사람이 없으면 로그인할 때마다 한 줄씩 영원히 쌓인다
 // (chat_images의 보관 기간 정리와 같은 이유·같은 방식).
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+
+// 세션이 하나도 안 남은 게스트 계정을 지우는 문장.
+//
+// 게스트는 password_hash가 빈 값이라 다시 로그인할 방법이 없다(verifyPassword).
+// 세션이 만료되거나 로그아웃하면 그 행은 누구도 다시 쓸 수 없는데, 지우는 곳이
+// 없어서 "바로 시작하기"를 누른 횟수만큼 users에 영원히 쌓이고 있었다 —
+// 위에서 세션에 대해 막아둔 것과 똑같은 증가가 한 테이블 옆에서 일어난 셈이다.
+//
+// created_at 조건은 가입 직후를 지키기 위한 것이다. 게스트 입장은 "users에
+// 넣고 → sessions에 넣는" 두 단계라(routes/auth.ts), 그 사이에 청소가 돌면
+// 방금 만든 계정이 "세션 없는 게스트"로 보여 지워지고 뒤따르는 세션 insert가
+// 외래키 오류로 실패한다. 한 시간 넘은 것만 지우면 그 틈이 생기지 않는다.
+export const DELETE_ORPHAN_GUESTS = `
+  delete from users u
+   where u.is_guest
+     and u.created_at < now() - interval '1 hour'
+     and not exists (select 1 from sessions s where s.user_id = u.id)`;
+
+async function cleanupAccounts(): Promise<void> {
+  // 순서가 있다. 만료된 세션을 먼저 지워야 그 세션의 주인이 이번 회차에 걸린다.
+  await writePool.query(`delete from sessions where expires_at <= now()`);
+  await writePool.query(DELETE_ORPHAN_GUESTS);
+}
+
 const cleaner = setInterval(() => {
-  writePool.query(`delete from sessions where expires_at <= now()`).catch((e: unknown) => {
+  cleanupAccounts().catch((e: unknown) => {
     console.error("세션 정리 실패:", e instanceof Error ? e.message : e);
   });
 }, CLEANUP_INTERVAL_MS);

@@ -176,6 +176,29 @@ export function createRagEngine(deps: RagDeps): RagEngine {
         let promptTokens: number | null = null;
         let outputTokens: number | null = null;
 
+        // 사용자가 떠나서 끊긴 답변을 기록한다.
+        //
+        // 중간에 끊긴 스트림은 성공이 아니다. done을 보내지 않고, 로그에도 끊긴
+        // 답변임을 남긴다 — 이 로그가 이 프로젝트가 자기 상태를 판단하는 근거라서,
+        // 성공으로 적히거나 아예 빠지면 관측이 통째로 거짓말이 된다.
+        //
+        // 끊김을 알아채는 자리는 두 곳이라 함수로 묶었다. 예전엔 아래 루프를
+        // 빠져나온 경우에만 기록했는데, 실제 생성기는 신호를 받으면 다음 조각을
+        // 내주지 않고 AbortError를 던진다(Gemini SDK·Ollama fetch 모두). 그 경로는
+        // catch에서 조용히 return해 버려서, 운영에서는 떠난 사용자의 질문이 한
+        // 건도 기록되지 않고 있었다.
+        const logInterrupted = (): void => {
+          log({
+            question,
+            answer: answer ? `${answer} (중단됨)` : "(중단됨)",
+            refused: false,
+            topSimilarity,
+            promptTokens,
+            outputTokens,
+            latencyMs: elapsed(),
+          });
+        };
+
         try {
           for await (const chunk of generator.stream(question, contexts, signal, image)) {
             // 떠난 사용자를 위해 토큰을 더 만들지 않는다. 여기서 빠져나가면
@@ -191,8 +214,12 @@ export function createRagEngine(deps: RagDeps): RagEngine {
             }
           }
         } catch (genErr) {
-          // 사용자가 떠나서 우리가 끊은 것은 장애가 아니다. 조용히 끝낸다.
-          if (signal.aborted) return;
+          // 사용자가 떠나서 우리가 끊은 것은 장애가 아니다. 오류 이벤트도 degrade도
+          // 없이 끝낸다 — 다만 끊겼다는 사실은 기록한다.
+          if (signal.aborted) {
+            logInterrupted();
+            return;
+          }
 
           // 생성만 실패한 상황이다. 출처는 이미 보냈으니 사용자를 빈손으로
           // 두지 않고, 답변 생성만 포기한다(degradation).
@@ -221,19 +248,9 @@ export function createRagEngine(deps: RagDeps): RagEngine {
           return;
         }
 
-        // 중간에 끊긴 스트림은 성공이 아니다. done을 보내지 않고, 로그에도
-        // 끊긴 답변임을 남긴다 — 이 프로젝트가 자기 상태를 판단하는 근거라서
-        // 여기에 성공으로 기록되면 관측이 통째로 거짓말이 된다.
+        // 루프를 스스로 빠져나온 경우(생성기가 예외 없이 멈춘 경우)의 끊김.
         if (signal.aborted) {
-          log({
-            question,
-            answer: answer ? `${answer} (중단됨)` : "(중단됨)",
-            refused: false,
-            topSimilarity,
-            promptTokens,
-            outputTokens,
-            latencyMs: elapsed(),
-          });
+          logInterrupted();
           return;
         }
 

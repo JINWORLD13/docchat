@@ -24,5 +24,7 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  /* 테스트는 브라우저가 아니라 Node에서 돈다(node:test) — tsconfig.test.json이 본다 */
+  "exclude": ["src/**/*.test.ts"]
 }

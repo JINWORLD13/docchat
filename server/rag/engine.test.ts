@@ -274,6 +274,64 @@ test("도중에 사용자가 떠나면 완료를 보내지 않고 중단으로 �
   assert.equal(records[0]?.answer, "앞부분 (중단됨)");
 });
 
+test("생성기가 취소에 예외로 반응해도 중단으로 기록한다", async () => {
+  // 실제 생성기는 전부 이 모양이다. Gemini SDK도 Ollama fetch도, 신호를 받으면
+  // 다음 조각을 내주는 게 아니라 AbortError를 던진다. 위 테스트처럼 "취소된 뒤에도
+  // 얌전히 다음 조각을 내주는" 생성기만 보면, 운영에서 실제로 타는 이 경로의
+  // 기록 누락이 드러나지 않는다 — 떠난 사용자의 질문이 로그에서 통째로 사라졌다.
+  const { records, logger } = fakeLogger();
+  const controller = new AbortController();
+
+  const engine = createRagEngine({
+    embedder: okEmbedder,
+    store: fakeStore([chunk(0.9)]).store,
+    generator: {
+      async *stream(): AsyncIterable<AnswerChunk> {
+        yield { text: "앞부분" };
+        controller.abort(); // 사용자가 탭을 닫은 시점
+        throw new DOMException("This operation was aborted", "AbortError");
+      },
+    },
+    logger,
+    now: () => 0,
+  });
+
+  const events = await collect(engine.ask("질문", UNRESTRICTED, controller.signal));
+
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ["sources", "delta"],
+    "취소는 장애가 아니다 — error도 done도 붙이지 않는다"
+  );
+  assert.equal(records.length, 1, "끊긴 질문도 한 줄로 남아야 한다");
+  assert.equal(records[0]?.answer, "앞부분 (중단됨)");
+  assert.equal(records[0]?.refused, false);
+});
+
+test("첫 조각이 나오기 전에 떠나도 중단으로 기록한다", async () => {
+  const { records, logger } = fakeLogger();
+  const controller = new AbortController();
+
+  const engine = createRagEngine({
+    embedder: okEmbedder,
+    store: fakeStore([chunk(0.9)]).store,
+    generator: {
+      // 아무것도 yield하지 않고 첫 next()에서 던진다(throwingGenerator와 같은 모양).
+      async *stream(): AsyncIterable<AnswerChunk> {
+        controller.abort();
+        throw new DOMException("This operation was aborted", "AbortError");
+      },
+    },
+    logger,
+    now: () => 0,
+  });
+
+  const events = await collect(engine.ask("질문", UNRESTRICTED, controller.signal));
+
+  assert.deepEqual(events.map((e) => e.type), ["sources"]);
+  assert.equal(records[0]?.answer, "(중단됨)");
+});
+
 test("열람 범위와 topK를 저장소에 그대로 넘긴다", async () => {
   const scoped: Scope = { groups: ["고객사-A"] };
   const { seen, store } = fakeStore([chunk(0.9)]);

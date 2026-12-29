@@ -8,7 +8,7 @@ import {
   type FormEvent,
 } from "react";
 import { socket } from "./socket";
-import { MAX_IMAGE_BYTES, uploadChatImage } from "../api";
+import { MAX_IMAGE_BYTES, describeFailure, uploadChatImage } from "../api";
 import { displaySize, readDimensions } from "../images";
 import type { ChatMessage } from "./types";
 
@@ -67,6 +67,19 @@ export default function Room({
   const typingTimer = useRef<number | undefined>(undefined);
   // 마지막으로 "입력 중"을 보낸 시각 (handleChange에서 묶어 보내기 위해)
   const lastTypingSent = useRef(0);
+  // 진행 중인 이미지 업로드. 방을 떠날 때 끊으려고 들고 있는다(아래 effect).
+  const uploadAbort = useRef<AbortController | null>(null);
+
+  // 방을 떠나면 올리던 이미지도 그만둔다.
+  //
+  // 이 컴포넌트는 방마다 새로 마운트된다(LiveChat의 key={room}). 그런데 소켓은
+  // 하나를 계속 쓰고, 서버는 "그 소켓이 지금 있는 방"에 메시지를 넣는다. 그래서
+  // 업로드가 끝나기 전에 방을 옮기면, 뒤늦게 나가는 image 이벤트가 옮겨 간 방에
+  // 도착한다 — A방에 올린 사진이 B방에 뜬다. 떠날 때 업로드를 끊고, 이미 끝난
+  // 경우에도 보내지 않도록 sendImage에서 한 번 더 확인한다.
+  useEffect(() => {
+    return () => uploadAbort.current?.abort();
+  }, []);
 
   useEffect(() => {
     // 핸들러를 변수에 담아두고 off에 그대로 넘긴다.
@@ -124,9 +137,9 @@ export default function Room({
     // history를 놓칠 수 있다.
     //
     // 연결돼 있을 때만 보낸다. 끊긴 동안 emit하면 socket.io가 버퍼에 담았다가
-    // 재연결 순간 먼저 흘려보내는데, 그러면 LiveChat이 보내는 hello보다 join이
-    // 앞질러 나가 "먼저 닉네임을 정해주세요"로 거절당한다.
-    // 끊긴 상태에서의 재입장은 LiveChat의 connect 핸들러가 책임진다.
+    // 재연결 순간 흘려보내는데, 재연결 때는 LiveChat의 connect 핸들러도 있던
+    // 방으로 join을 보낸다 — 같은 입장 요청이 두 번 나가 서버의 동작 버킷
+    // 토큰만 하나 더 쓴다. 끊긴 상태에서의 재입장은 그쪽 한 곳이 책임진다.
     if (socket.connected) socket.emit("join", { room });
 
     return () => {
@@ -183,9 +196,10 @@ export default function Room({
     // 끊긴 상태에서는 보내지 않는다.
     //
     // 그냥 emit하면 socket.io가 버퍼에 담아뒀다가 재연결 직후 흘려보내는데,
-    // 그 시점의 서버 소켓은 아직 hello를 못 받아 닉네임도 방도 없다. 서버는
-    // 그 메시지를 조용히 버리고, 화면에는 입력창이 비워진 것만 남는다 —
-    // 보낸 줄 알았던 말이 아무 데도 없는 상태가 된다.
+    // 버퍼는 connect 이벤트보다 먼저 비워진다 — 즉 재입장(join)보다 앞서
+    // 도착한다. 재연결은 새 소켓이라 그 시점의 서버 소켓은 아직 어느 방에도
+    // 없고, 서버는 그 메시지를 조용히 버린다. 화면에는 입력창이 비워진 것만
+    // 남아, 보낸 줄 알았던 말이 아무 데도 없는 상태가 된다.
     // 버리더라도 입력한 글은 남겨서 다시 보낼 수 있게 한다.
     if (!connected) {
       setUploadError("연결이 끊겨 있어요. 다시 연결되면 보내주세요.");
@@ -239,15 +253,22 @@ export default function Room({
       return;
     }
 
+    const controller = new AbortController();
+    uploadAbort.current = controller;
     setUploading(true);
     try {
       const { width, height } = await readDimensions(file);
-      const { id } = await uploadChatImage(file, width, height);
+      const { id } = await uploadChatImage(file, width, height, controller.signal);
+      // 올리는 사이에 방을 떠났으면 보내지 않는다(위 effect의 주석).
+      if (controller.signal.aborted) return;
       // 업로드가 끝나야 방에 알린다. 반대 순서면 아직 없는 이미지를 가리키게 된다.
       socket.emit("image", { imageId: id });
     } catch (e) {
-      setUploadError(e instanceof Error ? e.message : "이미지를 보내지 못했어요.");
+      // 떠나면서 우리가 끊은 것은 실패가 아니다. 보여줄 화면도 이미 없다.
+      if (controller.signal.aborted) return;
+      setUploadError(describeFailure(e, "이미지를 보내지 못했어요."));
     } finally {
+      if (uploadAbort.current === controller) uploadAbort.current = null;
       setUploading(false);
     }
   }

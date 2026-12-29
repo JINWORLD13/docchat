@@ -52,12 +52,22 @@ const ROOM_SWEEP_MS = 60_000;
 // id는 우리가 발급한 uuid만 받는다 (routes/images.ts와 같은 기준).
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// 핸드셰이크를 거절하면서 "세션이 없어서"라는 사유를 함께 싣는다.
+// 핸드셰이크를 거절하면서 사유 코드를 함께 싣는다.
 // socket.io는 미들웨어 에러의 message와 data를 그대로 클라이언트의
-// connect_error로 넘겨준다. HTTP의 401에 해당하는 신호다.
-function unauthorized(message: string): Error {
+// connect_error로 넘겨준다.
+//
+// 코드는 두 가지 일을 한다.
+// - unauthorized: HTTP의 401에 해당하는 신호. 화면이 로그인으로 돌아간다.
+// - 코드가 "있다"는 사실 자체: 이 거절이 서버의 판단이라는 표시다. 화면이 받는
+//   connect_error에는 서버에 닿지도 못한 경우(전송 실패)도 섞여 오는데, 그쪽
+//   message는 "xhr poll error" 같은 라이브러리 내부 용어다. 화면은 코드가 붙은
+//   것만 문구 그대로 보여주고 나머지는 자기 말로 바꾼다(web/realtime/LiveChat.tsx).
+//   그래서 거절은 전부 이 함수로 만든다 — 코드 없이 던지면 사유가 화면에 안 나온다.
+type RejectCode = "unauthorized" | "rate_limited" | "auth_unavailable";
+
+function rejection(code: RejectCode, message: string): Error {
   const err = new Error(message);
-  (err as Error & { data?: unknown }).data = { code: "unauthorized" };
+  (err as Error & { data?: unknown }).data = { code };
   return err;
 }
 
@@ -115,7 +125,7 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
       // 같은 이유다(싼 검사가 비싼 검사보다 앞).
       const ip = requestIp(socket.handshake.headers, socket.handshake.address);
       if (!allowHandshake(ip)) {
-        next(new Error("연결 시도가 너무 잦아요. 잠시 후 다시 시도해주세요."));
+        next(rejection("rate_limited", "연결 시도가 너무 잦아요. 잠시 후 다시 시도해주세요."));
         return;
       }
 
@@ -127,7 +137,7 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
         // 사람은 HTTP 요청을 하나도 안 보내므로 401을 만날 일이 없고,
         // "연결에 실패했어요"만 반복하는 화면에 갇힌다.
         // 문구가 아니라 코드로 주는 이유는 문구가 언제든 바뀌기 때문이다.
-        next(unauthorized("로그인이 필요해요."));
+        next(rejection("unauthorized", "로그인이 필요해요."));
         return;
       }
       socket.data.user = { id: user.id, displayName: user.displayName };
@@ -135,11 +145,11 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
       socket.data.sessionToken = token ?? undefined;
       next();
     })().catch(() =>
-      // 여기는 세션 조회 자체가 터진 경우다(DB 장애 등). 표식을 달지 않는다 —
-      // 이걸 "로그인 안 됨"으로 알리면 DB가 잠깐 흔들린 것이 전원 강제
+      // 여기는 세션 조회 자체가 터진 경우다(DB 장애 등). unauthorized를 달지
+      // 않는다 — 이걸 "로그인 안 됨"으로 알리면 DB가 잠깐 흔들린 것이 전원 강제
       // 로그아웃이 된다. requireLogin이 같은 상황을 401이 아니라 500으로
       // 올려보내는 것과 같은 이유다(auth.ts).
-      next(new Error("로그인 확인에 실패했어요."))
+      next(rejection("auth_unavailable", "로그인 확인에 실패했어요. 잠시 후 다시 연결할게요."))
     );
   });
 
@@ -198,7 +208,14 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
   };
 
   // 방 청소 타이머. unref()라 이 타이머 때문에 프로세스가 살아 있진 않는다.
-  setInterval(() => sweepRooms(), ROOM_SWEEP_MS).unref();
+  //
+  // 지운 방이 있으면 목록을 다시 뿌린다. 목록은 "방 구성이 바뀔 때"만 나가는데
+  // (broadcastRooms 주석), 청소도 방 구성을 바꾸는 일이다. 안 뿌리면 로비에는
+  // 이미 없는 방이 다음 입장·퇴장 때까지 남아 있고, 그걸 누른 사람은 대화
+  // 기록이 있는 방인 줄 알고 들어가 빈 방을 새로 만들게 된다.
+  setInterval(() => {
+    if (sweepRooms() > 0) broadcastRooms();
+  }, ROOM_SWEEP_MS).unref();
 
   io.on("connection", (socket) => {
     // 제한과 회수의 기준이 되는 값. socket.id는 재연결마다 새로 생겨서
@@ -396,6 +413,10 @@ export function attachRealtime(httpServer: HttpServer): ChatServer {
             socket.emit("chatError", "이미지를 찾을 수 없어요. 다시 올려주세요.");
             return;
           }
+          // DB를 다녀오는 사이 방을 옮겼거나 나갔으면 보내지 않는다.
+          // publish는 "지금" 있는 방을 읽으므로, 이 확인이 없으면 A방에서 보낸
+          // 사진이 그 사이 옮겨 간 B방에 뜬다 — 보낸 사람이 고른 적 없는 방이다.
+          if (socket.data.room !== room) return;
           publish(
             (base): ImageMessage => ({
               ...base,

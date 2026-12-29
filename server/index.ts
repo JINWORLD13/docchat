@@ -26,6 +26,7 @@ import { migrate } from "./migrate.ts";
 import { attachRealtime } from "./realtime/gateway.ts";
 import { roomStats } from "./realtime/rooms.ts";
 import { chatRateLimitStats } from "./realtime/ratelimit.ts";
+import { createShutdown, trackConnections, waitUntil } from "./shutdown.ts";
 import type { MetricsResponse } from "./types.ts";
 
 const app = express();
@@ -87,7 +88,14 @@ app.use((req, res, next) => {
 // 한 리소스에 상한이 두 개 있으면 반드시 서로 맞춰야 한다.
 app.use(express.json({ limit: "2mb" }));
 
+// 종료 절차가 시작되면 503을 돌려준다(lifecycle은 파일 아래쪽에서 만든다).
+// 상태 확인을 보는 쪽(로드밸런서·배포 플랫폼)에게 "이 인스턴스로는 새 요청을
+// 보내지 말라"고 알리는 신호다. 이미 열려 있는 연결의 요청은 계속 처리한다.
 app.get("/api/health", (_req, res) => {
+  if (lifecycle.isShuttingDown()) {
+    res.status(503).json({ ok: false, shuttingDown: true });
+    return;
+  }
   res.json({ ok: true });
 });
 
@@ -245,7 +253,61 @@ app.use(errorHandler);
 // Socket.IO가 붙을 곳이 이 http 서버이기 때문 — 같은 포트에서 HTTP(문서 Q&A)와
 // WebSocket(실시간 채팅)을 함께 받는다.
 const httpServer = createServer(app);
-attachRealtime(httpServer);
+// 연결 기록은 listen 전에 걸어야 첫 연결부터 잡힌다(shutdown.ts).
+const drainer = trackConnections(httpServer);
+const io = attachRealtime(httpServer);
+
+// --- 종료 절차 ---
+//
+// 순서가 곧 의존 관계다(shutdown.ts):
+//   1) 새 연결을 그만 받고, 실시간 소켓을 닫고, 흘러나오던 답변(SSE)이 끝나기를
+//      기다린다. 소켓은 io.close()로 닫는다 — 서버가 "끊는다"고 통보하는
+//      disconnect와 달리 전송 계층만 닫히므로, 클라이언트는 평소의 재연결
+//      절차로 새 인스턴스에 다시 붙는다(web의 LiveChat이 방 재입장까지 한다).
+//   2) 연결 없이 도는 작업을 기다린다. 카카오 콜백이 그렇다 — HTTP 응답은 이미
+//      끝났는데 생성은 계속 돌고, 그 작업은 처리 슬롯을 쥐고 있다
+//      (routes/kakao.ts). 슬롯이 다 빌 때까지가 "하던 일이 끝날 때까지"다.
+//   3) 마지막에 DB 풀을 반납한다. pool.end()는 나가 있는 커넥션이 돌아오기를
+//      기다리므로, 답변 끝에 쓰는 질문 로그(adapters/logger.ts)도 마저 들어간다.
+//
+// 시간은 배포 플랫폼의 종료 유예(Render 기본 30초)보다 짧게 잡는다. 그쪽 시계가
+// 먼저 끝나면 SIGKILL이라 아무것도 정리하지 못한다.
+const DRAIN_GRACE_MS = Number(process.env.SHUTDOWN_GRACE_MS || 10_000);
+const SHUTDOWN_TIMEOUT_MS = Number(process.env.SHUTDOWN_TIMEOUT_MS || 25_000);
+
+const lifecycle = createShutdown({
+  hardTimeoutMs: SHUTDOWN_TIMEOUT_MS,
+  exit: (code) => process.exit(code),
+  steps: [
+    {
+      name: "실시간 소켓 종료 · 진행 중인 응답 배수",
+      run: async () => {
+        const [, how] = await Promise.all([io.close(), drainer.drain(DRAIN_GRACE_MS)]);
+        if (how === "forced") {
+          console.warn(`[shutdown] ${DRAIN_GRACE_MS}ms 안에 끝나지 않은 연결을 끊었습니다`);
+        }
+      },
+    },
+    {
+      name: "연결 없는 작업(카카오 콜백) 대기",
+      run: async () => {
+        const idle = await waitUntil(() => {
+          const { inFlight, queued } = admissionStats();
+          return inFlight === 0 && queued === 0;
+        }, DRAIN_GRACE_MS);
+        if (!idle) console.warn("[shutdown] 처리 중인 질문을 남긴 채 종료합니다");
+      },
+    },
+    {
+      name: "DB 커넥션 풀 반납",
+      run: () => Promise.all([readPool.end(), writePool.end(), mediaPool.end()]),
+    },
+  ],
+});
+
+// 부팅(아래 migrate) 중에 신호가 와도 같은 절차로 끝나도록 listen보다 먼저 건다.
+process.on("SIGTERM", () => void lifecycle.shutdown("SIGTERM"));
+process.on("SIGINT", () => void lifecycle.shutdown("SIGINT"));
 
 // DB가 잠깐 안 되더라도 채팅과 상태 확인은 떠야 하므로 실패해도 켜고, 될 때까지 다시 시도한다.
 async function migrateUntilDone(): Promise<void> {
